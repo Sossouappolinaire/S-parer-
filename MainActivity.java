@@ -99,6 +99,8 @@ public class MainActivity extends Activity {
     private boolean seeking = false;
     private int lyIdx = -2;
     private ScrollView lyScroll;            // écran chanson : paroles qui défilent comme une vidéo
+    private volatile String lyricsQuery = "";      // « Artiste - Titre » saisi à la main pour chercher les paroles
+    private volatile String lyricsErr;             // dernière raison d'échec de la recherche de paroles
     private volatile boolean lyricsPdfSaved = false; // dernier PDF de paroles bien enregistré ?
     private TextView lyPlayBtn;             // bouton lecture/pause du panneau de paroles
     private SeekBar lySeek;                 // barre de progression du panneau de paroles
@@ -894,7 +896,65 @@ public class MainActivity extends Activity {
         // paroles : panneau séparé, façon vidéo / karaoké, qui défile au rythme de la lecture
         Stem lyS = lyricsStem();
         if (lyS != null) col.addView(buildLyricsCard(lyS), Ui.lp(M, W, 0, 0, 0, 14));
+        else col.addView(buildNoLyricsCard(), Ui.lp(M, W, 0, 0, 0, 14));
         updateLive(true);
+    }
+
+    /** Piste de chant (sinon première piste lisible) sur laquelle chercher les paroles. */
+    private Stem vocalStem() {
+        Stem v = null;
+        for (Stem x : stems) {
+            String l = x.name.toLowerCase(Locale.ROOT);
+            if (l.contains("chant") && !l.contains("chœur") && !l.contains("choeur") && !l.contains("instrumental")) {
+                if (v == null || l.contains("principal")) v = x;
+            }
+        }
+        if (v != null) return v;
+        for (Stem x : stems) if (x.file != null && x.file.exists()) return x;
+        return null;
+    }
+
+    /** Carte « Paroles » affichée quand aucune parole n'a été trouvée : explique pourquoi et permet de relancer. */
+    private View buildNoLyricsCard() {
+        LinearLayout card = vbox();
+        card.setBackground(Ui.box(Ui.INK, 18, Ui.ORANGE, 2));
+        card.setPadding(Ui.dp(14), Ui.dp(12), Ui.dp(14), Ui.dp(12));
+        card.addView(Ui.text(this, "🎤 Paroles", 16, Ui.WHITE, true));
+        card.addView(Ui.text(this, analysisTitle(), 12, LY_DIM, false), Ui.lp(M, W, 0, 2, 0, 8));
+        final Stem target = vocalStem();
+        boolean busy = target != null && target.lyricsBusy;
+        String msg;
+        if (busy) msg = "Recherche des paroles…";
+        else if (lyricsErr != null) msg = "Paroles non trouvées : " + lyricsErr;
+        else msg = "Le nom du fichier n'est pas un titre. Écrivez « Artiste - Titre » ci-dessous.";
+        card.addView(Ui.text(this, msg, 14, Ui.WHITE, false), Ui.lp(M, W, 0, 4, 0, 10));
+        if (target != null && !busy) {
+            EditText q = new EditText(this);
+            q.setHint("Artiste - Titre");
+            q.setHintTextColor(LY_DIM);
+            q.setTextColor(Ui.WHITE);
+            q.setTextSize(15);
+            q.setSingleLine(true);
+            q.setText(lyricsQuery);
+            q.setBackground(Ui.box(0xFF111111, 12, 0, 0));
+            q.setPadding(Ui.dp(12), Ui.dp(9), Ui.dp(12), Ui.dp(9));
+            q.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence c, int a1, int b1, int c1) { }
+                @Override public void onTextChanged(CharSequence c, int a1, int b1, int c1) { lyricsQuery = c.toString(); }
+                @Override public void afterTextChanged(Editable e) { }
+            });
+            card.addView(q, Ui.lp(M, W, 0, 0, 0, 10));
+            TextView b = Ui.text(this, "Chercher les paroles", 15, Ui.WHITE, true);
+            b.setGravity(Gravity.CENTER);
+            b.setBackground(Ui.box(Ui.ORANGE, 14, 0, 0));
+            b.setPadding(Ui.dp(14), Ui.dp(9), Ui.dp(14), Ui.dp(9));
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override public void onClick(View v) { startLyrics(target); }
+            });
+            Ui.pressable(b);
+            card.addView(b);
+        }
+        return card;
     }
 
     /** Carte « Paroles » indépendante du lecteur : écran sombre où les paroles défilent comme dans une vidéo. */
@@ -1632,7 +1692,8 @@ public class MainActivity extends Activity {
      * tout va bien, sinon le message d'erreur. À appeler hors du fil principal.
      */
     private String fetchLyrics(Stem s, boolean allowWhisper) {
-        String[] an = LyricsClient.splitName(analysisTitle());
+        String qName = (lyricsQuery != null && !lyricsQuery.trim().isEmpty()) ? lyricsQuery.trim() : analysisTitle();
+        String[] an = LyricsClient.splitName(qName);
         LyricsClient.Result r = LyricsClient.fetch(an[1], an[0], durationSec(s.file));
         String txt = null;
         String src = null;
@@ -1643,7 +1704,7 @@ public class MainActivity extends Activity {
             String token = prefs.getString("groq_token", "").trim();
             String lang = prefs.getString("groq_lang", "").trim().toLowerCase(Locale.ROOT);
             if (token.isEmpty()) {
-                return "paroles introuvables en ligne pour « " + analysisTitle()
+                return "paroles introuvables en ligne pour « " + qName
                         + " » (nom attendu : Artiste - Titre). Ajoutez une clé Groq (Profil) pour les écrire à l'oreille.";
             }
             try {
@@ -1680,6 +1741,7 @@ public class MainActivity extends Activity {
             @Override public void run() {
                 try {
                     String err = fetchLyrics(s, true);
+                    lyricsErr = err;
                     if (err == null) toastLater("Paroles prêtes (" + s.lyricsSrc + ")" + (lyricsPdfSaved ? " · PDF enregistré" : "") + " : voir la carte Paroles du lecteur");
                     else toastLater(err);
                 } finally {
@@ -1707,7 +1769,9 @@ public class MainActivity extends Activity {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    if (fetchLyrics(target, false) == null) toastLater("Paroles trouvées (" + target.lyricsSrc + ")" + (lyricsPdfSaved ? " · PDF enregistré" : ""));
+                    String aerr = fetchLyrics(target, false);
+                    lyricsErr = aerr;
+                    if (aerr == null) toastLater("Paroles trouvées (" + target.lyricsSrc + ")" + (lyricsPdfSaved ? " · PDF enregistré" : ""));
                 } finally {
                     target.lyricsBusy = false;
                     ui.post(new Runnable() {
