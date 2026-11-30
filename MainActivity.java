@@ -67,6 +67,7 @@ public class MainActivity extends Activity {
         boolean poly;
         List<PitchTranscriber.Note> notes;
         volatile String lyrics;
+        volatile String lyricsSrc;
         volatile String engine = "";
         volatile boolean lyricsBusy;
         volatile float pct;
@@ -97,6 +98,13 @@ public class MainActivity extends Activity {
     private SeekBar seek;
     private boolean seeking = false;
     private int lyIdx = -2;
+    private ScrollView lyScroll;            // écran chanson : paroles qui défilent comme une vidéo
+    private volatile boolean lyricsPdfSaved = false; // dernier PDF de paroles bien enregistré ?
+    private TextView lyPlayBtn;             // bouton lecture/pause du panneau de paroles
+    private SeekBar lySeek;                 // barre de progression du panneau de paroles
+    private TextView lyClock;               // horloge du panneau de paroles
+    private TextView lyPlain;               // paroles sans horodatage (défilement proportionnel)
+    private final List<TextView> lyViews = new ArrayList<>();
     private String lastNow = "";
     private String lyCacheSrc = null;
     private List<LyricLine> lyCache = new ArrayList<>();
@@ -640,7 +648,42 @@ public class MainActivity extends Activity {
         return out;
     }
 
+    private static final int LY_DIM = 0x88FFFFFF;
+
+    /** Écran chanson : met en avant la ligne en cours et fait défiler les paroles au rythme de la lecture. */
+    private void updateLyricScroll(double sec, boolean force) {
+        if (lyScroll == null) return;
+        if (!lyViews.isEmpty()) {
+            List<LyricLine> lines = lyricLines();
+            int idx = -1;
+            for (int i = 0; i < lines.size(); i++) {
+                if (lines.get(i).t <= sec + 0.15) idx = i; else break;
+            }
+            if (!force && idx == lyIdx) return;
+            lyIdx = idx;
+            for (int i = 0; i < lyViews.size(); i++) {
+                lyViews.get(i).setTextColor(i == idx ? Ui.WHITE : LY_DIM);
+            }
+            if (idx >= 0 && idx < lyViews.size()) {
+                final TextView cur = lyViews.get(idx);
+                lyScroll.post(new Runnable() {
+                    @Override public void run() {
+                        if (lyScroll == null) return;
+                        int target = cur.getTop() + cur.getHeight() / 2 - lyScroll.getHeight() / 2;
+                        lyScroll.smoothScrollTo(0, Math.max(0, target));
+                    }
+                });
+            }
+        } else if (lyPlain != null && (force || tickCount % 3 == 0)) {
+            int dur = durMs();
+            if (dur <= 0 || lyScroll.getChildCount() == 0) return;
+            int range = lyScroll.getChildAt(0).getHeight() - lyScroll.getHeight();
+            if (range > 0) lyScroll.scrollTo(0, (int) ((double) range * Math.min(1.0, sec * 1000.0 / dur)));
+        }
+    }
+
     private void updateLyrics(double sec, boolean force) {
+        if (lyScroll != null) { updateLyricScroll(sec, force); return; }
         if (lyCur == null) return;
         List<LyricLine> lines = lyricLines();
         int idx = -1;
@@ -678,6 +721,8 @@ public class MainActivity extends Activity {
         if (force || tickCount % 15 == 0) {
             if (clockLabel != null) clockLabel.setText(fmtTime(pos) + " / " + fmtTime(durMs()));
             if (seek != null && !seeking) seek.setProgress(pos);
+            if (lyClock != null) lyClock.setText(fmtTime(pos) + " / " + fmtTime(durMs()));
+            if (lySeek != null && !seeking) lySeek.setProgress(pos);
             for (Stem x : stems) {
                 if (x.playLabel != null) x.playLabel.setText(playText(x));
             }
@@ -808,21 +853,6 @@ public class MainActivity extends Activity {
                     12, Ui.MUTED, false), Ui.lp(M, W, 0, 0, 0, 4));
         }
 
-        // paroles
-        if (!lyricLines().isEmpty()) {
-            LinearLayout ly = vbox();
-            ly.setBackground(Ui.box(Ui.YELLOW_SOFT, 14, 0, 0));
-            ly.setPadding(Ui.dp(12), Ui.dp(10), Ui.dp(12), Ui.dp(10));
-            lyPrev = Ui.text(this, "", 12, Ui.MUTED, false);
-            lyCur = Ui.text(this, "♪", 17, Ui.INK, true);
-            lyNext = Ui.text(this, "", 12, Ui.MUTED, false);
-            lyPrev.setMinLines(1); lyNext.setMinLines(1); lyCur.setMinLines(2);
-            ly.addView(lyPrev);
-            ly.addView(lyCur, Ui.lp(M, W, 0, 3, 0, 3));
-            ly.addView(lyNext);
-            card.addView(ly, Ui.lp(M, W, 0, 10, 0, 0));
-        }
-
         // commandes
         LinearLayout ctl = new LinearLayout(this);
         ctl.setOrientation(LinearLayout.HORIZONTAL);
@@ -860,7 +890,117 @@ public class MainActivity extends Activity {
         card.addView(ctl, Ui.lp(M, W, 0, 10, 0, 0));
 
         col.addView(card, Ui.lp(M, W, 0, 0, 0, 14));
+
+        // paroles : panneau séparé, façon vidéo / karaoké, qui défile au rythme de la lecture
+        Stem lyS = lyricsStem();
+        if (lyS != null) col.addView(buildLyricsCard(lyS), Ui.lp(M, W, 0, 0, 0, 14));
         updateLive(true);
+    }
+
+    /** Carte « Paroles » indépendante du lecteur : écran sombre où les paroles défilent comme dans une vidéo. */
+    private View buildLyricsCard(Stem ls) {
+        LinearLayout card = vbox();
+        card.setBackground(Ui.box(Ui.INK, 18, Ui.ORANGE, 2));
+        card.setPadding(Ui.dp(14), Ui.dp(12), Ui.dp(14), Ui.dp(12));
+
+        card.addView(Ui.text(this, "🎤 Paroles", 16, Ui.WHITE, true));
+        card.addView(Ui.text(this, analysisTitle(), 12, LY_DIM, false), Ui.lp(M, W, 0, 2, 0, 8));
+
+        card.addView(buildLyricsPanel(ls, 320), new LinearLayout.LayoutParams(M, W));
+
+        LinearLayout ctl = new LinearLayout(this);
+        ctl.setOrientation(LinearLayout.HORIZONTAL);
+        ctl.setGravity(Gravity.CENTER_VERTICAL);
+        lyPlayBtn = Ui.text(this, mixPaused ? "▶" : "⏸", 16, Ui.WHITE, true);
+        lyPlayBtn.setGravity(Gravity.CENTER);
+        lyPlayBtn.setBackground(Ui.box(Ui.ORANGE, 14, 0, 0));
+        lyPlayBtn.setPadding(Ui.dp(14), Ui.dp(7), Ui.dp(14), Ui.dp(7));
+        lyPlayBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { togglePauseAll(); }
+        });
+        Ui.pressable(lyPlayBtn);
+        ctl.addView(lyPlayBtn);
+        lySeek = new SeekBar(this);
+        lySeek.setMax(Math.max(1, durMs()));
+        lySeek.setProgress(posMs());
+        lySeek.setProgressTintList(ColorStateList.valueOf(Ui.ORANGE));
+        lySeek.setThumbTintList(ColorStateList.valueOf(Ui.ORANGE));
+        lySeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (fromUser) { seekAll(progress); updateLive(true); }
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { seeking = true; }
+            @Override public void onStopTrackingTouch(SeekBar sb) { seeking = false; }
+        });
+        ctl.addView(lySeek, new LinearLayout.LayoutParams(0, W, 1f));
+        lyClock = Ui.text(this, "", 11, LY_DIM, false);
+        ctl.addView(lyClock);
+        card.addView(ctl, Ui.lp(M, W, 0, 10, 0, 0));
+        return card;
+    }
+
+    // ============================================================ paroles qui défilent dans le lecteur
+    /** Paroles sans horodatage, pour la lecture à l'écran. */
+    private static String lyricsForReading(String raw) {
+        Pattern pat = Pattern.compile("^(\\d+):(\\d{1,2}(?:\\.\\d+)?)\\s+(.*)$");
+        StringBuilder sb = new StringBuilder();
+        for (String line : raw.split("\n")) {
+            Matcher m = pat.matcher(line.trim());
+            sb.append(m.matches() ? m.group(3) : line).append('\n');
+        }
+        return sb.toString().trim();
+    }
+
+    private Stem lyricsStem() {
+        for (Stem x : stems) if (x.lyrics != null) return x;
+        return null;
+    }
+
+    /**
+     * Panneau de paroles façon karaoké, à placer dans le lecteur à côté des instruments : la ligne chantée
+     * est en blanc et centrée, les autres en gris, le tout défile au rythme de la lecture. Un appui sur une
+     * ligne saute à ce moment. Sans horodatage, le texte défile proportionnellement à l'avancement.
+     */
+    private View buildLyricsPanel(Stem ls, int heightDp) {
+        final ScrollView sc = new ScrollView(this);
+        sc.setVerticalScrollBarEnabled(false);
+        sc.setBackground(Ui.box(0xFF111111, 14, 0, 0));
+        LinearLayout inner = vbox();
+        inner.setPadding(Ui.dp(14), 0, Ui.dp(14), 0);
+        int pad = Ui.dp(heightDp / 2 - 20);
+        inner.addView(new View(this), new LinearLayout.LayoutParams(M, pad));
+        List<LyricLine> lines = lyricLines();
+        if (!lines.isEmpty()) {
+            for (final LyricLine ll : lines) {
+                TextView tv = Ui.text(this, ll.text, 20, LY_DIM, true);
+                tv.setGravity(Gravity.CENTER);
+                tv.setPadding(0, Ui.dp(8), 0, Ui.dp(8));
+                tv.setOnClickListener(new View.OnClickListener() {
+                    @Override public void onClick(View v) {
+                        if (mix.isEmpty()) return;
+                        seekAll((int) (ll.t * 1000));
+                        updateLive(true);
+                    }
+                });
+                lyViews.add(tv);
+                inner.addView(tv, new LinearLayout.LayoutParams(M, W));
+            }
+        } else {
+            lyPlain = Ui.text(this, lyricsForReading(ls.lyrics), 18, Ui.WHITE, true);
+            lyPlain.setGravity(Gravity.CENTER);
+            lyPlain.setLineSpacing(0, 1.25f);
+            inner.addView(lyPlain, new LinearLayout.LayoutParams(M, W));
+        }
+        inner.addView(new View(this), new LinearLayout.LayoutParams(M, pad));
+        sc.addView(inner, new ViewGroup.LayoutParams(M, W));
+        lyScroll = sc;
+        LinearLayout box = vbox();
+        box.addView(sc, new LinearLayout.LayoutParams(M, Ui.dp(heightDp)));
+        if (ls.lyricsSrc != null) {
+            box.addView(Ui.text(this, "Paroles · " + ls.lyricsSrc + (ls.lyricsSrc.startsWith("Whisper") ? " (peut contenir des erreurs)" : ""),
+                    11, LY_DIM, false), Ui.lp(M, W, 0, 4, 0, 0));
+        }
+        return box;
     }
 
     // ============================================================ navigation
@@ -928,6 +1068,8 @@ public class MainActivity extends Activity {
         instViews.clear();
         roll = null; rollNow = null; clockLabel = null; lyPrev = null; lyCur = null; lyNext = null;
         playAllBtn = null; seek = null; lyIdx = -2; lastNow = "";
+        lyScroll = null; lyPlain = null; lyViews.clear();
+        lyPlayBtn = null; lySeek = null; lyClock = null;
 
         content.removeAllViews();
         final ScrollView sv = new ScrollView(this);
@@ -1464,37 +1606,110 @@ public class MainActivity extends Activity {
             TextView t = Ui.text(this, s.lyrics, 13, Ui.INK, false);
             t.setTextIsSelectable(true);
             lc.addView(t, Ui.lp(M, W, 0, 8, 0, 6));
-            lc.addView(Ui.text(this, "Écrit par Whisper (Groq) : peut contenir des erreurs.", 11, Ui.MUTED, false));
+            lc.addView(Ui.text(this, (s.lyricsSrc != null ? "Source : " + s.lyricsSrc + (s.lyricsSrc.startsWith("Whisper") ? " : peut contenir des erreurs." : ".") : "Peut contenir des erreurs."), 11, Ui.MUTED, false));
             col.addView(lc, Ui.lp(M, W, 0, 14, 0, 0));
         }
     }
 
-    // ============================================================ paroles (Groq / Whisper)
-    private void startLyrics(final Stem s) {
-        final String token = prefs.getString("groq_token", "").trim();
-        final String lang = prefs.getString("groq_lang", "").trim().toLowerCase(Locale.ROOT);
-        if (token.isEmpty()) {
-            toast("Ajoutez d'abord votre clé API Groq (Profil)");
-            select(3);
-            return;
+    // ============================================================ paroles (LRCLIB / Lyrics.ovh / Whisper)
+    /** Durée de la piste en secondes (0 si inconnue). */
+    private static int durationSec(File f) {
+        android.media.MediaMetadataRetriever r = new android.media.MediaMetadataRetriever();
+        try {
+            r.setDataSource(f.getAbsolutePath());
+            String d = r.extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION);
+            return d == null ? 0 : Math.round(Long.parseLong(d) / 1000f);
+        } catch (Throwable t) {
+            return 0;
+        } finally {
+            try { r.release(); } catch (Throwable ignored) { }
         }
+    }
+
+    /**
+     * Cherche les paroles d'une piste : LRCLIB, puis Lyrics.ovh (gratuits, sans clé), puis, si
+     * {@code allowWhisper} et qu'une clé Groq est saisie, écriture par Whisper. Renvoie null si
+     * tout va bien, sinon le message d'erreur. À appeler hors du fil principal.
+     */
+    private String fetchLyrics(Stem s, boolean allowWhisper) {
+        String[] an = LyricsClient.splitName(analysisTitle());
+        LyricsClient.Result r = LyricsClient.fetch(an[1], an[0], durationSec(s.file));
+        String txt = null;
+        String src = null;
+        if (r != null) {
+            txt = r.text;
+            src = r.source;
+        } else if (allowWhisper) {
+            String token = prefs.getString("groq_token", "").trim();
+            String lang = prefs.getString("groq_lang", "").trim().toLowerCase(Locale.ROOT);
+            if (token.isEmpty()) {
+                return "paroles introuvables en ligne pour « " + analysisTitle()
+                        + " » (nom attendu : Artiste - Titre). Ajoutez une clé Groq (Profil) pour les écrire à l'oreille.";
+            }
+            try {
+                txt = GroqClient.transcribe(token, s.file, lang);
+                src = "Whisper (Groq)";
+                if (txt.isEmpty()) txt = "Aucune parole détectée.";
+            } catch (Exception e) {
+                return "Erreur Groq : " + e.getMessage();
+            }
+        } else {
+            return "paroles introuvables en ligne";
+        }
+        s.lyrics = txt;
+        s.lyricsSrc = src;
+        String title = analysisTitle();
+        try { NoteStore.saveLyrics(getApplicationContext(), title, s.name, s.lyrics); } catch (Throwable ignored) { }
+        // paroles aussi enregistrées en PDF, nommé d'après le morceau, dans le dossier du morceau
+        try {
+            StemStore.saveLyricsPdf(getApplicationContext(), title,
+                    LyricsPdf.build(title, s.lyricsSrc, lyricsForReading(s.lyrics)));
+            lyricsPdfSaved = true;
+        } catch (Throwable t) {
+            lyricsPdfSaved = false;
+        }
+        return null;
+    }
+
+    private void startLyrics(final Stem s) {
         if (s.lyricsBusy) return;
         s.lyricsBusy = true;
         render(false);
-        toast("Écriture des paroles en cours…");
+        toast("Recherche des paroles…");
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    String txt = GroqClient.transcribe(token, s.file, lang);
-                    s.lyrics = txt.isEmpty() ? "Aucune parole détectée." : txt;
-                    if (!stemsTitle.isEmpty()) {
-                        try { NoteStore.saveLyrics(getApplicationContext(), stemsTitle, s.name, s.lyrics); } catch (Throwable ignored) { }
-                    }
-                    toastLater("Paroles prêtes : voir en bas de l'onglet Pistes");
-                } catch (Exception e) {
-                    toastLater("Erreur Groq : " + e.getMessage());
+                    String err = fetchLyrics(s, true);
+                    if (err == null) toastLater("Paroles prêtes (" + s.lyricsSrc + ")" + (lyricsPdfSaved ? " · PDF enregistré" : "") + " : voir la carte Paroles du lecteur");
+                    else toastLater(err);
                 } finally {
                     s.lyricsBusy = false;
+                    ui.post(new Runnable() {
+                        @Override public void run() { render(false); }
+                    });
+                }
+            }
+        }).start();
+    }
+
+    /** Après une séparation : cherche tout seul les paroles de la piste de chant (LRCLIB / Lyrics.ovh). */
+    private void autoLyrics() {
+        Stem v = null;
+        for (Stem x : stems) {
+            String l = x.name.toLowerCase(Locale.ROOT);
+            if (l.contains("chant") && !l.contains("chœur") && !l.contains("choeur") && !l.contains("instrumental")) {
+                if (v == null || l.contains("principal")) v = x;
+            }
+        }
+        if (v == null || v.lyrics != null || v.lyricsBusy || v.file == null || !v.file.exists()) return;
+        final Stem target = v;
+        target.lyricsBusy = true;
+        new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    if (fetchLyrics(target, false) == null) toastLater("Paroles trouvées (" + target.lyricsSrc + ")" + (lyricsPdfSaved ? " · PDF enregistré" : ""));
+                } finally {
+                    target.lyricsBusy = false;
                     ui.post(new Runnable() {
                         @Override public void run() { render(false); }
                     });
@@ -1557,7 +1772,7 @@ public class MainActivity extends Activity {
         });
         card.addView(mode, Ui.lp(W, W, 0, 0, 0, 0));
 
-        TextView ly = Ui.text(this, s.lyricsBusy ? "Paroles…" : (s.lyrics != null ? "Paroles ✓" : "Paroles (Groq)"),
+        TextView ly = Ui.text(this, s.lyricsBusy ? "Paroles…" : (s.lyrics != null ? "Paroles ✓" : "Paroles"),
                 11, Ui.INK, true);
         ly.setBackground(Ui.box(Ui.YELLOW_SOFT, 10, 0, 0));
         ly.setPadding(Ui.dp(9), Ui.dp(4), Ui.dp(9), Ui.dp(4));
@@ -1816,7 +2031,7 @@ public class MainActivity extends Activity {
         LinearLayout g = vbox();
         g.setBackground(Ui.box(Ui.WHITE, 18, Ui.YELLOW_BORDER, 1.5f));
         g.setPadding(Ui.dp(14), Ui.dp(14), Ui.dp(14), Ui.dp(14));
-        g.addView(Ui.text(this, "Réglages Groq (paroles)", 16, Ui.INK, true));
+        g.addView(Ui.text(this, "Paroles de secours : Whisper (Groq, facultatif)", 16, Ui.INK, true));
         g.addView(field("Clé API Groq (console.groq.com/keys)", "groq_token", "", false));
         g.addView(field("Langue des paroles (fr, en… vide = automatique)", "groq_lang", "", false));
         col.addView(g, Ui.lp(M, W, 0, 12, 0, 0));
@@ -2223,6 +2438,7 @@ public class MainActivity extends Activity {
                 // enregistrement automatique dans Musique/Separonsta : le morceau reste utilisable hors ligne
                 if (!alreadySaved && !title.isEmpty()) downloadStems(true);
                 autoAnalyzeMissing(0);
+                autoLyrics();
             }
         });
     }

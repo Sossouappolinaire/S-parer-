@@ -51,3 +51,21 @@ Les fichiers `ic_launcher*.png/.xml` à la racine sont copiés dans `res/` au mo
 - **L'analyse est rangée à côté de l'audio** : `Musique/Separonsta/<titre>/<instrument>/<instrument>.mid` (vrai fichier MIDI, avec le moteur et les paroles). Après une réinstallation, l'application la relit au lieu de refaire l'analyse.
 - **Accès à la musique** demandé au démarrage pour retrouver les morceaux du dossier Separonsta après une réinstallation.
 - **Arrière-plan** : pendant une séparation ou une analyse, une notification « en cours » s'affiche et Android n'arrête plus l'application quand on la quitte. Sur certains téléphones (Tecno, Infinix, Xiaomi…), désactivez aussi l'économie de batterie pour l'application.
+
+## Paroles automatiques (v1.7)
+- Après la séparation, l'app cherche toute seule les paroles de la piste de chant avec **LRCLIB** (paroles synchronisées ou simples, sans clé), puis **Lyrics.ovh** en secours (paroles simples, sans clé).
+- La recherche utilise le nom du fichier : nommez-le **« Artiste - Titre »** pour de meilleurs résultats (sans artiste, seul LRCLIB est interrogé, par titre). La durée de la piste sert à choisir la bonne version.
+- Les paroles synchronisées défilent dans le lecteur ; les paroles simples s'affichent dans l'onglet Pistes.
+- Le bouton **Paroles** d'une piste relance la recherche. Si rien n'est trouvé et qu'une clé Groq est saisie (Profil), Whisper écrit les paroles à l'oreille (peut contenir des erreurs).
+- Les paroles sont enregistrées avec l'analyse (hors ligne ensuite).
+
+## Paroles dans le lecteur (v1.7)
+Dans la carte **Lecteur** (onglet Pistes), à l'endroit où défilent les instruments (piano, basse, batterie, solo…), un panneau **Paroles** s'ajoute à côté : fond sombre, texte en grand, la ligne chantée en blanc et centrée, les autres en gris. Les paroles défilent toutes seules au rythme de la lecture, façon karaoké ; un appui sur une ligne saute à ce moment du morceau. Si les paroles ne sont pas synchronisées (Lyrics.ovh), le texte défile proportionnellement à l'avancement du morceau.
+
+## Panneau Paroles séparé (v1.8)
+Les paroles ne sont plus dans la carte **Lecteur** : elles ont leur **propre carte « 🎤 Paroles »**, juste en dessous. C'est un écran sombre façon vidéo/karaoké : la ligne chantée est en blanc et centrée, les autres en gris, et le texte défile tout seul au rythme de la lecture. La carte a ses propres commandes (lecture/pause, barre de progression, horloge) ; un appui sur une ligne saute à ce moment du morceau.
+
+## Paroles en PDF (v1.8)
+Dès que les paroles sont trouvées (LRCLIB, Lyrics.ovh ou Whisper), l'app crée un **PDF nommé d'après le morceau** (`<titre>.pdf`, sans les horodatages). Le bouton **Paroles** d'une piste le régénère.
+- Android 9 et moins : `Musique/Separonsta/<titre>/<titre>.pdf`, avec les pistes.
+- Android 10 et plus : le système interdit les PDF dans Musique, le fichier est donc dans `Documents/Separonsta/<titre>/<titre>.pdf` (même nom de dossier).

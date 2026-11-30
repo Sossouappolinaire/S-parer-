@@ -140,6 +140,69 @@ final class StemStore {
         return null;
     }
 
+    // ------------------------------------------------------------ paroles en PDF
+    /**
+     * Enregistre les paroles en PDF, nommé d'après le titre du morceau : <titre>.pdf
+     * Android 9 et moins : Musique/Separonsta/<titre>/<titre>.pdf (même dossier que les pistes).
+     * Android 10 et plus : le système interdit les PDF dans Musique, le fichier va donc dans
+     * Documents/Separonsta/<titre>/<titre>.pdf (même nom de dossier).
+     */
+    static void saveLyricsPdf(Context ctx, String title, byte[] pdf) throws Exception {
+        String fileName = safe(title) + ".pdf";
+        if (Build.VERSION.SDK_INT >= 29) {
+            String rel = Environment.DIRECTORY_DOCUMENTS + "/" + ROOT + "/" + safe(title) + "/";
+            ContentResolver cr = ctx.getContentResolver();
+            Uri coll = MediaStore.Files.getContentUri("external");
+            Uri target = null;
+            Cursor c = null;
+            try {
+                c = cr.query(coll, new String[]{MediaStore.MediaColumns._ID},
+                        MediaStore.MediaColumns.RELATIVE_PATH + "=? AND " + MediaStore.MediaColumns.DISPLAY_NAME + "=?",
+                        new String[]{rel, fileName}, null);
+                if (c != null && c.moveToFirst()) {
+                    target = android.content.ContentUris.withAppendedId(coll, c.getLong(0));
+                }
+            } finally {
+                if (c != null) c.close();
+            }
+            boolean created = false;
+            if (target == null) {
+                ContentValues v = new ContentValues();
+                v.put(MediaStore.MediaColumns.DISPLAY_NAME, fileName);
+                v.put(MediaStore.MediaColumns.MIME_TYPE, "application/pdf");
+                v.put(MediaStore.MediaColumns.RELATIVE_PATH, rel);
+                v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                target = cr.insert(coll, v);
+                created = true;
+            }
+            if (target == null) throw new java.io.IOException("création du PDF impossible");
+            OutputStream os = cr.openOutputStream(target, "wt");
+            try {
+                os.write(pdf);
+                os.flush();
+            } finally {
+                os.close();
+            }
+            if (created) {
+                ContentValues done = new ContentValues();
+                done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                cr.update(target, done, null, null);
+            }
+        } else {
+            File root = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC), ROOT);
+            File dir = new File(root, safe(title));
+            if (!dir.exists() && !dir.mkdirs()) throw new java.io.IOException("dossier impossible à créer");
+            File out = new File(dir, fileName);
+            java.io.FileOutputStream fo = new java.io.FileOutputStream(out);
+            try {
+                fo.write(pdf);
+            } finally {
+                fo.close();
+            }
+            android.media.MediaScannerConnection.scanFile(ctx, new String[]{out.getAbsolutePath()}, null, null);
+        }
+    }
+
     // ------------------------------------------------------------ fichier d'analyse (.mid) à côté de l'audio
     /** Enregistre l'analyse d'une piste : Separonsta/<titre>/<instrument>/<instrument>.mid */
     static void saveAnalysisFile(Context ctx, String title, String instrument, byte[] data) throws Exception {
