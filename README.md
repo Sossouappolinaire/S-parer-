@@ -69,3 +69,18 @@ Les paroles ne sont plus dans la carte **Lecteur** : elles ont leur **propre car
 Dès que les paroles sont trouvées (LRCLIB, Lyrics.ovh ou Whisper), l'app crée un **PDF nommé d'après le morceau** (`<titre>.pdf`, sans les horodatages). Le bouton **Paroles** d'une piste le régénère.
 - Android 9 et moins : `Musique/Separonsta/<titre>/<titre>.pdf`, avec les pistes.
 - Android 10 et plus : le système interdit les PDF dans Musique, le fichier est donc dans `Documents/Separonsta/<titre>/<titre>.pdf` (même nom de dossier).
+
+## Ralenti, voix des notes et mix (v1.9)
+Dans la carte **Lecteur** :
+- **🐢 Vitesse de lecture** : 0,5× · 0,75× · 1× · 1,25×. Le morceau ralentit sans changer de ton, et les notes, le piano et les paroles restent synchronisés.
+- **🎚 Jouer ensemble** : une puce par piste (piano, chant, basse…). Touchez-en une pour l'**ajouter** au mix ou la **retirer**, pendant la lecture (ex. piano + chant en même temps).
+- **🗣 Voix** : choisissez une piste (piano, basse, chant…) et la **voix du téléphone** annonce en français les notes au moment où elles se jouent. Au piano elle précise la main (« main gauche Do, main droite Mi ») et nomme les accords (« accord La mineur »). Touchez « Voix arrêtée » pour la couper. Il faut une voix française dans Réglages > Synthèse vocale.
+
+## Voix Google, intervalle et grille d'accords (v2.0)
+- **Moteur de la voix** : « Voix automatique » (celle du téléphone) ou « Voix Google ». Si la voix Google n'est pas installée, l'app ouvre sa page Play Store (« Synthèse vocale Google ») : un appui sur Installer suffit. Si la voix française manque, l'écran de téléchargement des voix s'ouvre.
+- **Intervalle à expliquer** : avancez le curseur du lecteur, touchez **📍 Début**, avancez (20 secondes ou plus), touchez **🏁 Fin**, puis **▶ Expliquer l'intervalle**. La voix dit d'abord le nombre de temps, le tempo et la grille de l'intervalle, puis la musique démarre au point de départ, la voix annonce chaque mesure et chaque note, et tout s'arrête à la fin. En dehors de l'intervalle, la voix se tait.
+- **Grille d'accords simple** : l'app trouve le tempo et le nombre de temps par mesure (2, 3 ou 4), puis place **un accord par mesure, à intervalles réguliers**. Seuls six accords sont utilisés : **Do, Ré m, Mi m, Fa, Sol, La m** (aucun accord compliqué). La grille s'affiche dans le Lecteur avec la mesure en cours surlignée.
+- « Accords seulement » : la voix ne dit que les mesures et les accords, sans les notes.
+
+## La voix ne parle que sur demande (v2.1)
+Sans demande, la lecture est exactement comme avant : la voix ne dit rien et la grille d'accords n'est pas affichée. La voix et la grille n'apparaissent que lorsque vous définissez un intervalle (📍 Début, 🏁 Fin) et touchez **▶ Expliquer l'intervalle**. Les puces de piste dans « Piste à expliquer » servent seulement à choisir la piste commentée (par défaut : le piano, sinon la première piste avec notes).
