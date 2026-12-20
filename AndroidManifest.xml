@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- garde le processeur éveillé pendant une séparation écran éteint -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
 
     <!-- voix du téléphone (Android 11+) -->
     <queries>
@@ -21,6 +23,7 @@
 
     <application
         android:allowBackup="false"
+        android:largeHeap="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:label="Constant séparateur"

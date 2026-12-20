@@ -96,13 +96,21 @@ public class MainActivity extends Activity {
     private boolean mixPaused = false;
     // ralenti de lecture (la hauteur du son ne change pas)
     private float playSpeed = 1f;
-    private static final float[] SPEEDS = {0.5f, 0.75f, 1f, 1.25f};
+    private static final float[] SPEEDS = {0.25f, 0.5f, 0.75f, 1f, 1.25f};
+    private float lastGoodSpeed = 1f;
+    private boolean speedWarned = false;
     // voix du téléphone qui annonce les notes / accords de la piste choisie
     private static final class VoiceEv {
         final double t; final String text; final boolean bar;
         VoiceEv(double t, String text, boolean bar) { this.t = t; this.text = text; this.bar = bar; }
     }
-    private boolean voiceNotes = true;                 // la voix dit aussi les notes (sinon : accords seulement)
+    private boolean voiceNotes = false;                // la voix dit aussi les notes de la piste (sinon : accords seulement)
+    private boolean notesRelative = false;             // noms des notes : vrais noms ou par rapport au Do de la tonalité
+    private String explainText = "";                   // fiche écrite de l'explication
+    private List<Section> sections = new ArrayList<>();
+    private List<int[]> demoSegs = new ArrayList<>(); // la grille à démontrer : {accord, nombre de temps}
+    private int demoToken = 0;                         // change quand la démonstration doit s'arrêter
+    private short[] clapPcm;
     private double exStart = -1, exEnd = -1;           // intervalle à expliquer, en secondes (-1 = non défini)
     private boolean exActive = false, explainWaiting = false, pendingExplain = false;
     private long exStartedAt = 0;
@@ -111,9 +119,21 @@ public class MainActivity extends Activity {
     private static final String[] G_SPOKEN = {"Do", "Ré mineur", "Mi mineur", "Fa", "Sol", "La mineur"};
     private static final int[][] G_TONES = {{0, 4, 7}, {2, 5, 9}, {4, 7, 11}, {5, 9, 0}, {7, 11, 2}, {9, 0, 4}};
     private static final class Grid {
-        double t0, barDur, bpm;
-        int meter;
-        int[] chord;
+        double t0, beat, barDur, bpm;
+        int meter, nbeats;
+        int tonic;        // note qui joue le rôle du Do (0 = Do ... 6 = Fa dièse ...)
+        boolean minor;    // le morceau sonne en mineur : on le lit via son relatif majeur
+        int minorTonic;   // tonique du mineur (si minor)
+        int[] chord;      // un accord (0..5) par temps, nommé par rapport au Do de la tonalité
+    }
+    private static final class Section {
+        String label;     // Intro, Pause ou Fin
+        double t0, t1;
+        Stem inst;        // l'instrument qui joue ce passage
+    }
+    private static final class NoteGroup {
+        final double t; final int[] pitches;
+        NoteGroup(double t, int[] pitches) { this.t = t; this.pitches = pitches; }
     }
     private Grid grid = null;
     private String gridKey = "";
@@ -228,7 +248,12 @@ public class MainActivity extends Activity {
         setContentView(root);
 
         render(false);
+        // clé MVSEP enregistrée automatiquement après l'installation (une seule fois : vous pouvez la changer dans Profil)
+        if (!prefs.getBoolean("default_token_set", false)) {
+            prefs.edit().putString("token", SupabaseConfig.DEFAULT_MVSEP_TOKEN).putBoolean("default_token_set", true).apply();
+        }
         loadTokenFromSupabase();
+        ui.postDelayed(new Runnable() { @Override public void run() { resumePending(); } }, 2000);
         requestMediaAccess();
     }
 
@@ -257,7 +282,17 @@ public class MainActivity extends Activity {
 
     // ------------------------------------------------------------ travail en arrière-plan
     /** Démarre la notification « en cours » : Android n'arrête plus l'appli quand on la quitte. */
+    private android.os.PowerManager.WakeLock wakeLock;
+
     private void keepAlive(String text) {
+        try {
+            if (wakeLock == null) {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(android.content.Context.POWER_SERVICE);
+                if (pm != null) wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "stemnotes:work");
+            }
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(3 * 60 * 60 * 1000L);
+        } catch (Throwable ignored) {
+        }
         try {
             Intent i = new Intent(this, WorkService.class);
             i.putExtra("text", text);
@@ -272,6 +307,7 @@ public class MainActivity extends Activity {
         ui.postDelayed(new Runnable() {
             @Override public void run() {
                 if (busy) return; // une autre tâche vient de démarrer (analyse après séparation)
+                try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Throwable ignored) { }
                 try { stopService(new Intent(MainActivity.this, WorkService.class)); } catch (Throwable ignored) { }
             }
         }, 3000);
@@ -283,15 +319,19 @@ public class MainActivity extends Activity {
             @Override
             public void run() {
                 try {
-                    final String t = SupabaseConfig.fetchMvsepToken();
-                    if (t.isEmpty() || t.equals(prefs.getString("token", ""))) return;
-                    prefs.edit().putString("token", t).apply();
-                    ui.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            render(false);
+                    // la clé intégrée prime ; la clé en ligne ne sert que si aucune clé n'est enregistrée
+                    if (prefs.getString("token", "").trim().isEmpty()) {
+                        final String t = SupabaseConfig.fetchMvsepToken();
+                        if (!t.isEmpty()) {
+                            prefs.edit().putString("token", t).apply();
+                            ui.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    render(false);
+                                }
+                            });
                         }
-                    });
+                    }
                 } catch (Exception ignored) {
                     // hors ligne : on garde la clé déjà enregistrée
                 }
@@ -542,6 +582,7 @@ public class MainActivity extends Activity {
         mixPaused = false;
         exActive = false;
         explainWaiting = false;
+        demoToken++;
         stopVoice();
     }
 
@@ -676,21 +717,37 @@ public class MainActivity extends Activity {
     private void applySpeed(MediaPlayer p) {
         try {
             p.setPlaybackParams(new PlaybackParams().setSpeed(playSpeed).setPitch(1f));
-        } catch (Exception ignored) {
-            // appareil sans ralenti : la lecture reste à vitesse normale
+            lastGoodSpeed = playSpeed;
+        } catch (Exception e) {
+            if (playSpeed < 1f && playSpeed != lastGoodSpeed) {
+                // vitesse refusée par l'appareil : retour à la dernière vitesse qui marchait
+                if (!speedWarned) {
+                    speedWarned = true;
+                    toast("Cet appareil ne ralentit pas jusqu'à " + Math.round(playSpeed * 100) + " %");
+                }
+                playSpeed = lastGoodSpeed;
+                try { p.setPlaybackParams(new PlaybackParams().setSpeed(playSpeed).setPitch(1f)); } catch (Exception ignored) { }
+            }
+        }
+    }
+
+    /** Change la vitesse sans reconstruire l'écran (utilisé pendant que le curseur glisse). */
+    private void setSpeedLive(float f) {
+        playSpeed = Math.max(0.1f, Math.min(1.5f, f));
+        speedWarned = false;
+        for (MediaPlayer p : mix.values()) {
+            if (isPlayingSafe(p)) applySpeed(p); // les pistes en pause l'appliquent à la reprise
         }
     }
 
     private void setSpeed(float f) {
-        playSpeed = f;
-        for (MediaPlayer p : mix.values()) {
-            if (isPlayingSafe(p)) applySpeed(p); // les pistes en pause l'appliquent à la reprise
-        }
+        setSpeedLive(f);
         render(false);
     }
 
     private static String speedLabel(float f) {
-        return (f == 1f ? "1" : (f == 0.5f ? "0,5" : (f == 0.75f ? "0,75" : "1,25"))) + "×";
+        String t = (f == Math.floor(f)) ? String.valueOf((int) f) : String.valueOf(f).replace('.', ',');
+        return t + "×";
     }
 
     // ------------------------------------------------------------ voix qui annonce les notes
@@ -745,10 +802,16 @@ public class MainActivity extends Activity {
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override public void onStart(String id) { }
                     @Override public void onDone(String id) {
-                        if ("intro".equals(id)) ui.post(new Runnable() { @Override public void run() { startExplainPlayback(); } });
+                        if (id != null && !"note".equals(id)) {
+                            final String fid = id;
+                            ui.post(new Runnable() { @Override public void run() { onSpeechDone(fid); } });
+                        }
                     }
                     @Override public void onError(String id) {
-                        if ("intro".equals(id)) ui.post(new Runnable() { @Override public void run() { startExplainPlayback(); } });
+                        if (id != null && !"note".equals(id)) {
+                            final String fid = id;
+                            ui.post(new Runnable() { @Override public void run() { onSpeechDone(fid); } });
+                        }
                     }
                 });
                 ttsReady = true;
@@ -784,27 +847,50 @@ public class MainActivity extends Activity {
     }
 
     // ------------------------------------------------------------ intervalle à expliquer
-    private int barAt(double sec) {
-        if (grid == null) return 0;
-        int b = (int) Math.floor((sec - grid.t0) / grid.barDur);
-        return Math.max(0, Math.min(grid.chord.length - 1, b));
+    private static final String[] DEG_FR = {"Do", "Do dièse", "Ré", "Ré dièse", "Mi", "Fa", "Fa dièse", "Sol", "Sol dièse", "La", "La dièse", "Si"};
+    private static final String[] KEY_MAJOR_FR = {"Do", "Ré bémol", "Ré", "Mi bémol", "Mi", "Fa", "Fa dièse", "Sol", "La bémol", "La", "Si bémol", "Si"};
+    private static final String[] KEY_MINOR_FR = {"Do", "Do dièse", "Ré", "Ré dièse", "Mi", "Fa", "Fa dièse", "Sol", "Sol dièse", "La", "Si bémol", "Si"};
+    private static final String[] NUM_FR = {"zéro", "une", "deux", "trois", "quatre", "cinq", "six", "sept", "huit", "neuf", "dix"};
+    private static final double[] KS_MAJ = {6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88};
+    private static final double[] KS_MIN = {6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17};
+
+    private double beatTime(int k) { return grid.t0 + k * grid.beat; }
+
+    private String noteName(int pitch) {
+        int pc = ((pitch % 12) + 12) % 12;
+        if (notesRelative && grid != null) pc = (pc - grid.tonic + 12) % 12;
+        return DEG_FR[pc];
     }
 
-    private String explainIntro() {
-        StringBuilder sb = new StringBuilder();
-        if (grid == null) return "Début de l'explication.";
-        sb.append("Mesure à ").append(grid.meter).append(" temps, environ ")
-                .append(Math.round(grid.bpm)).append(" battements par minute. Grille : ");
-        int n = 0, prev = -2;
-        for (int i = barAt(exStart); i <= barAt(exEnd); i++) {
-            int c = grid.chord[i];
-            if (c < 0 || c == prev) continue;
-            prev = c;
-            if (n >= 8) { sb.append(", et ainsi de suite"); break; }
-            if (n++ > 0) sb.append(", ");
-            sb.append(G_SPOKEN[c]);
+    private static String spokenTime(double sec) {
+        int t = (int) Math.round(sec);
+        int m = t / 60, r = t % 60;
+        if (m == 0) return r + " secondes";
+        return m + (m > 1 ? " minutes" : " minute") + (r == 0 ? "" : " " + r);
+    }
+
+    /** Durée en temps (un temps = une noire) dite avec les valeurs de notes. */
+    private static String valueWord(int n) {
+        switch (n) {
+            case 1: return "une noire";
+            case 2: return "une blanche";
+            case 3: return "une blanche pointée";
+            case 4: return "une ronde";
+            default: break;
         }
-        return sb.toString();
+        int q = n / 4, r = n % 4;
+        String a = q == 1 ? "une ronde" : (q <= 10 ? NUM_FR[q] : String.valueOf(q)) + " rondes";
+        return r == 0 ? a : a + " plus " + valueWord(r);
+    }
+
+    private static String valueShort(int n) {
+        switch (n) {
+            case 1: return "noire";
+            case 2: return "blanche";
+            case 3: return "blanche pointée";
+            case 4: return "ronde";
+            default: return n % 4 == 0 ? (n / 4) + " rondes" : n + " temps";
+        }
     }
 
     private void explainStart() {
@@ -821,8 +907,10 @@ public class MainActivity extends Activity {
         }
         initTts();
         if (!ttsReady) { pendingExplain = true; toast("Préparation de la voix…"); return; }
+        demoToken++;
         ensureGrid();
-        voiceEv = buildVoiceEvents(voiceStem);
+        String intro = prepareExplain();
+        if (intro.length() > 3800) intro = intro.substring(0, 3800);
         exActive = true;
         pauseAll();
         seekAll((int) (exStart * 1000));
@@ -830,9 +918,85 @@ public class MainActivity extends Activity {
         explainWaiting = true;
         render(false);
         int r = TextToSpeech.ERROR;
-        try { r = tts.speak(explainIntro(), TextToSpeech.QUEUE_FLUSH, null, "intro"); } catch (Exception ignored) { }
-        if (r != TextToSpeech.SUCCESS) startExplainPlayback();
-        else ui.postDelayed(new Runnable() { @Override public void run() { startExplainPlayback(); } }, 25000);
+        try { r = tts.speak(intro, TextToSpeech.QUEUE_FLUSH, null, "intro"); } catch (Exception ignored) { }
+        if (r != TextToSpeech.SUCCESS) startDemo();
+        else ui.postDelayed(new Runnable() { @Override public void run() { startExplainPlayback(); } }, 300000);
+    }
+
+    // ------------------------------------------------------------ démonstration : on tape les temps et on lit la grille
+    private void speakStage(String text, String id) {
+        int r = TextToSpeech.ERROR;
+        try { r = tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, id); } catch (Exception ignored) { }
+        if (r != TextToSpeech.SUCCESS) onSpeechDone(id);
+    }
+
+    /** Étapes du cours, enchaînées quand la voix a fini de parler. */
+    private void onSpeechDone(String id) {
+        if (!exActive || !explainWaiting) return;
+        if ("intro".equals(id)) startDemo();
+        else if ("demoA".equals(id)) runClapPass(1);
+        else if ("demoB".equals(id)) runClapPass(2);
+        else if ("demoC".equals(id)) startExplainPlayback();
+    }
+
+    private void startDemo() {
+        if (!exActive || !explainWaiting) return;
+        if (demoSegs.isEmpty() || grid == null) { startExplainPlayback(); return; }
+        speakStage("Je vous montre la grille. Je tape un coup de main sur chaque temps, et je dis l'accord au moment où il change. Regardez bien.", "demoA");
+    }
+
+    /** Un coup de main par temps ; l'accord est dit au premier temps. Tour 1 : les accords. Tour 2 : les accords avec leur durée. */
+    private void runClapPass(final int pass) {
+        if (!exActive || !explainWaiting || grid == null) return;
+        final int token = demoToken;
+        long beatMs = (long) (Math.max(0.55, grid.beat / Math.max(0.1f, playSpeed)) * 1000);
+        long t = 500;
+        for (final int[] sg : demoSegs) {
+            for (int j = 0; j < sg[1]; j++) {
+                final boolean first = j == 0;
+                final String txt = pass == 1 ? G_SPOKEN[sg[0]] : G_SPOKEN[sg[0]] + ", " + valueWord(sg[1]);
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() {
+                        if (token != demoToken || !exActive || !explainWaiting) return;
+                        clap();
+                        if (first) sayNote(txt);
+                    }
+                }, t);
+                t += beatMs;
+            }
+        }
+        ui.postDelayed(new Runnable() {
+            @Override public void run() {
+                if (token != demoToken || !exActive || !explainWaiting) return;
+                if (pass == 1) speakStage("On recommence. Tapez avec moi, et lisez la grille avec moi.", "demoB");
+                else speakStage("Très bien ! Maintenant, écoutez la grille dans le morceau.", "demoC");
+            }
+        }, t + 300);
+    }
+
+    /** Petit bruit de main : un souffle très court généré ici, sans fichier son. */
+    private void clap() {
+        try {
+            final int sr = 22050;
+            if (clapPcm == null) {
+                int n = sr / 10;
+                short[] pcm = new short[n];
+                java.util.Random rnd = new java.util.Random(7);
+                for (int i = 0; i < n; i++) {
+                    double env = Math.exp(-i / (sr * 0.015));
+                    pcm[i] = (short) ((rnd.nextDouble() * 2 - 1) * env * 28000);
+                }
+                clapPcm = pcm;
+            }
+            final android.media.AudioTrack tr = new android.media.AudioTrack(android.media.AudioManager.STREAM_MUSIC, sr,
+                    android.media.AudioFormat.CHANNEL_OUT_MONO, android.media.AudioFormat.ENCODING_PCM_16BIT,
+                    clapPcm.length * 2, android.media.AudioTrack.MODE_STATIC);
+            tr.write(clapPcm, 0, clapPcm.length);
+            tr.play();
+            ui.postDelayed(new Runnable() {
+                @Override public void run() { try { tr.release(); } catch (Exception ignored) { } }
+            }, 400);
+        } catch (Exception ignored) { }
     }
 
     /** Lance la lecture de l'intervalle une fois l'introduction dite. */
@@ -845,24 +1009,26 @@ public class MainActivity extends Activity {
     }
 
     private void clearInterval() {
-        exStart = -1; exEnd = -1; exActive = false; explainWaiting = false; pendingExplain = false;
+        exStart = -1; exEnd = -1; exActive = false; explainWaiting = false; pendingExplain = false; demoToken++;
+        explainText = "";
+        voiceEv = new ArrayList<>();
         voiceLastSec = -10;
         stopVoice();
         render(false);
     }
 
-    /** Appelée à chaque image : annonce la mesure, l'accord ou la note qui vient d'arriver. */
+    /** Appelée à chaque image : dit la mesure, l'accord ou la note qui vient d'arriver. */
     private void voiceTick(double sec) {
         if (exActive && !explainWaiting && exEnd > 0 && sec >= exEnd
                 && System.currentTimeMillis() - exStartedAt > 800) {
             exActive = false;
             pauseAll();
-            sayNote("Fin de l'intervalle");
+            sayNote("Voilà, c'est la fin de l'extrait.");
             render(false);
             return;
         }
         if (!exActive || explainWaiting) return; // sans demande d'explication : lecture normale, la voix ne dit rien
-        if (voiceStem == null || voiceEv.isEmpty()) return;
+        if (voiceEv.isEmpty()) return;
         if (exStart >= 0 && exEnd > exStart && (sec < exStart - 0.05 || sec > exEnd)) {
             voiceLastSec = -10; // hors de l'intervalle : la voix se tait
             return;
@@ -874,13 +1040,13 @@ public class MainActivity extends Activity {
             voiceIdx = i;
             voiceLastSaid = -10;
         } else {
-            VoiceEv last = null, bar = null;
+            VoiceEv last = null, prio = null;
             while (voiceIdx < voiceEv.size() && voiceEv.get(voiceIdx).t <= sec) {
                 VoiceEv e = voiceEv.get(voiceIdx++);
                 last = e;
-                if (e.bar) bar = e;
+                if (e.bar) prio = e;
             }
-            VoiceEv say = bar != null ? bar : last;
+            VoiceEv say = prio != null ? prio : last;
             if (say != null && (say.bar || say.t - voiceLastSaid >= 0.3)) { // pas de coupure sur les passages très rapides
                 voiceLastSaid = say.t;
                 sayNote(say.text);
@@ -889,56 +1055,7 @@ public class MainActivity extends Activity {
         voiceLastSec = sec;
     }
 
-    private static String spokenNote(int pitch) {
-        return ChordNamer.noteFr(pitch).replace("♯", " dièse");
-    }
-
-    private List<VoiceEv> buildVoiceEvents(Stem s) {
-        List<VoiceEv> out = new ArrayList<>();
-        // 1. une annonce par mesure (accord de la grille simple)
-        List<VoiceEv> bars = new ArrayList<>();
-        if (grid != null) {
-            for (int i = 0; i < grid.chord.length; i++) {
-                int c = grid.chord[i];
-                if (c < 0) continue;
-                bars.add(new VoiceEv(Math.max(0, grid.t0 + i * grid.barDur), "Mesure " + (i + 1) + ", " + G_SPOKEN[c], true));
-            }
-        }
-        out.addAll(bars);
-        // 2. les notes de la piste choisie (sauf celles qui tombent juste sur un début de mesure)
-        List<PitchTranscriber.Note> src = notesOf(s);
-        if (voiceNotes && src != null && !isDrums(s)) {
-            boolean piano = s.name.toLowerCase(Locale.ROOT).contains("piano");
-            List<PitchTranscriber.Note> all = new ArrayList<>(src);
-            Collections.sort(all, new java.util.Comparator<PitchTranscriber.Note>() {
-                @Override public int compare(PitchTranscriber.Note a, PitchTranscriber.Note b) {
-                    return Double.compare(a.start, b.start);
-                }
-            });
-            int i = 0;
-            while (i < all.size()) {
-                int j = i + 1;
-                while (j < all.size() && all.get(j).start - all.get(i).start <= 0.06) j++;
-                double t = all.get(i).start;
-                boolean onBar = false;
-                if (grid != null) {
-                    double bt = grid.t0 + Math.round((t - grid.t0) / grid.barDur) * grid.barDur;
-                    onBar = Math.abs(t - bt) <= 0.15;
-                }
-                if (!onBar) {
-                    TreeSetInts ps = new TreeSetInts();
-                    for (int k = i; k < j; k++) ps.add(all.get(k).pitch);
-                    out.add(new VoiceEv(t, voiceText(ps.toArray(), piano), false));
-                }
-                i = j;
-            }
-        }
-        Collections.sort(out, new java.util.Comparator<VoiceEv>() {
-            @Override public int compare(VoiceEv a, VoiceEv b) { return Double.compare(a.t, b.t); }
-        });
-        return out;
-    }
-
+    // ------------------------------------------------------------ notes
     /** Petit ensemble trié de hauteurs, sans doublons. */
     private static final class TreeSetInts {
         private final java.util.TreeSet<Integer> set = new java.util.TreeSet<>();
@@ -951,28 +1068,339 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static String voiceText(int[] ps, boolean piano) {
+    /** Notes qui démarrent dans [a, b[, regroupées quand elles sont presque simultanées. */
+    private List<NoteGroup> noteGroups(List<PitchTranscriber.Note> src, double a, double b) {
+        List<NoteGroup> out = new ArrayList<>();
+        if (src == null) return out;
+        List<PitchTranscriber.Note> all = new ArrayList<>();
+        for (PitchTranscriber.Note n : src) if (n.start >= a && n.start < b) all.add(n);
+        Collections.sort(all, new java.util.Comparator<PitchTranscriber.Note>() {
+            @Override public int compare(PitchTranscriber.Note x, PitchTranscriber.Note y) {
+                return Double.compare(x.start, y.start);
+            }
+        });
+        int i = 0;
+        while (i < all.size()) {
+            int j = i + 1;
+            while (j < all.size() && all.get(j).start - all.get(i).start <= 0.06) j++;
+            TreeSetInts ps = new TreeSetInts();
+            for (int k = i; k < j; k++) ps.add(all.get(k).pitch);
+            out.add(new NoteGroup(all.get(i).start, ps.toArray()));
+            i = j;
+        }
+        return out;
+    }
+
+    /** Uniquement des noms de notes, jamais d'accord. */
+    private String voiceText(int[] ps, boolean piano) {
         int n = ps.length;
         if (n == 1) {
-            return (piano ? (ps[0] >= 60 ? "main droite " : "main gauche ") : "") + spokenNote(ps[0]);
+            return (piano ? (ps[0] >= 60 ? "main droite " : "main gauche ") : "") + noteName(ps[0]);
         }
         if (piano && n == 2 && ps[1] - ps[0] >= 5 && ps[0] <= 67 && ps[1] >= 53) {
-            return "main gauche " + spokenNote(ps[0]) + ", main droite " + spokenNote(ps[1]);
+            return "main gauche " + noteName(ps[0]) + ", main droite " + noteName(ps[1]);
         }
         StringBuilder sb = new StringBuilder();
-        if (piano) {
-            sb.append(ps[n - 1] < 60 ? "main gauche " : (ps[0] >= 60 ? "main droite " : "deux mains "));
-        }
+        if (piano) sb.append(ps[n - 1] < 60 ? "main gauche " : (ps[0] >= 60 ? "main droite " : "deux mains "));
         int max = Math.min(n, 4); // au-delà de 4 notes, la voix ne cite que les 4 premières
         for (int k = 0; k < max; k++) {
             if (k > 0) sb.append(" et ");
-            sb.append(spokenNote(ps[k]));
+            sb.append(noteName(ps[k]));
         }
         return sb.toString();
     }
 
-    // ------------------------------------------------------------ grille d'accords simple
-    /** Recalcule la grille si les pistes ou les notes ont changé. */
+    private String groupCard(NoteGroup g) {
+        StringBuilder sb = new StringBuilder();
+        for (int k = 0; k < g.pitches.length; k++) {
+            if (k > 0) sb.append('+');
+            sb.append(noteName(g.pitches[k]).replace(" dièse", "♯"));
+        }
+        return sb.toString();
+    }
+
+    // ------------------------------------------------------------ intro, pauses
+    private Stem pickInstrument(double a, double b, Stem vocal) {
+        Stem best = null;
+        int bestN = 2; // au moins 3 notes pour parler d'un instrument qui joue
+        for (Stem x : stems) {
+            if (x == vocal || x.notes == null || isDrums(x)) continue;
+            int n = 0;
+            for (PitchTranscriber.Note nt : x.notes) if (nt.start >= a && nt.start < b) n++;
+            if (n > bestN) { bestN = n; best = x; }
+        }
+        return best;
+    }
+
+    /**
+     * Intro : de la première note jouée jusqu'à l'entrée du chant, par l'instrument qui commence en premier.
+     * Pause : quand le chant s'arrête, par l'instrument qui joue pendant ce temps (Fin : après le dernier chant).
+     */
+    private List<Section> findSections(double durSec) {
+        List<Section> out = new ArrayList<>();
+        Stem vocal = null;
+        for (Stem x : stems) {
+            String ln = x.name.toLowerCase(Locale.ROOT);
+            if (x.notes != null && (ln.contains("chant") || ln.contains("voix") || ln.contains("vocal"))) { vocal = x; break; }
+        }
+        if (vocal == null) return out;
+        List<PitchTranscriber.Note> vn = new ArrayList<>();
+        for (PitchTranscriber.Note n : vocal.notes) if (n.end - n.start >= 0.15) vn.add(n);
+        if (vn.isEmpty()) return out;
+        Collections.sort(vn, new java.util.Comparator<PitchTranscriber.Note>() {
+            @Override public int compare(PitchTranscriber.Note x, PitchTranscriber.Note y) {
+                return Double.compare(x.start, y.start);
+            }
+        });
+        double firstVoc = vn.get(0).start;
+        Stem first = null;
+        double firstT = 1e9;
+        for (Stem x : stems) {
+            if (x == vocal || x.notes == null || isDrums(x)) continue;
+            for (PitchTranscriber.Note n : x.notes) if (n.start < firstT) { firstT = n.start; first = x; }
+        }
+        if (first != null && firstVoc - firstT >= 2.0) {
+            Section sc = new Section();
+            sc.label = "Intro"; sc.t0 = firstT; sc.t1 = firstVoc; sc.inst = first;
+            out.add(sc);
+        }
+        double prevEnd = vn.get(0).end;
+        for (int i = 1; i < vn.size(); i++) {
+            PitchTranscriber.Note n = vn.get(i);
+            if (n.start - prevEnd >= 4.0) {
+                Stem inst = pickInstrument(prevEnd, n.start, vocal);
+                if (inst != null) {
+                    Section sc = new Section();
+                    sc.label = "Pause"; sc.t0 = prevEnd; sc.t1 = n.start; sc.inst = inst;
+                    out.add(sc);
+                }
+            }
+            prevEnd = Math.max(prevEnd, n.end);
+        }
+        if (durSec - prevEnd >= 4.0) {
+            Stem inst = pickInstrument(prevEnd, durSec, vocal);
+            if (inst != null) {
+                Section sc = new Section();
+                sc.label = "Fin"; sc.t0 = prevEnd; sc.t1 = durSec; sc.inst = inst;
+                out.add(sc);
+            }
+        }
+        return out;
+    }
+
+    // ------------------------------------------------------------ préparation du cours
+    /** Prépare ce que la voix va dire, les annonces pendant la lecture et la fiche écrite. Renvoie l'introduction parlée. */
+    private String prepareExplain() {
+        double dur = durMs() / 1000.0;
+        sections = findSections(dur);
+        demoSegs = new ArrayList<>();
+        List<VoiceEv> chordEv = new ArrayList<>();
+        List<VoiceEv> otherEv = new ArrayList<>();
+        StringBuilder say = new StringBuilder();
+        StringBuilder card = new StringBuilder();
+        say.append("Bonjour ! Nous allons étudier l'extrait qui va de ").append(spokenTime(exStart))
+                .append(" à ").append(spokenTime(exEnd)).append(", soit ").append(Math.round(exEnd - exStart)).append(" secondes. ");
+        card.append("Extrait ").append(fmtTime((int) (exStart * 1000))).append(" → ").append(fmtTime((int) (exEnd * 1000)));
+
+        if (grid == null) {
+            say.append("Je n'ai pas réussi à déterminer clairement la mesure et la grille d'accords de ce morceau. ");
+            card.append("\nGrille d'accords : non trouvée");
+        } else {
+            int m = grid.meter;
+            String doName = KEY_MAJOR_FR[grid.tonic];
+            if (grid.minor) {
+                say.append("Première chose, la tonalité : ").append(KEY_MINOR_FR[grid.minorTonic]).append(" mineur. On la lit comme ")
+                        .append(doName).append(" majeur, qui a exactement les mêmes notes. ");
+                card.append("\nTonalité : ").append(KEY_MINOR_FR[grid.minorTonic]).append(" mineur (lu comme ").append(doName).append(" majeur)");
+            } else {
+                say.append("Première chose, la tonalité : ").append(doName).append(" majeur. ");
+                card.append("\nTonalité : ").append(doName).append(" majeur");
+            }
+            if (grid.tonic != 0) {
+                say.append("Ici, ").append(doName).append(" est notre Do : je nomme tous les accords par rapport à lui. ");
+                card.append("  → ").append(doName).append(" = Do");
+            } else {
+                say.append("Ici, pas de décalage : Do est bien Do. ");
+            }
+            say.append("La mesure est à ").append(m).append(" temps, le tempo est d'environ ").append(Math.round(grid.bpm))
+                    .append(" battements par minute, et un temps vaut une noire. ");
+            card.append("\n").append(m).append(" temps · environ ").append(Math.round(grid.bpm)).append(" bpm · 1 temps = 1 noire");
+
+            // temps chantés de l'extrait (hors intro et pauses)
+            boolean[] sung = new boolean[grid.nbeats];
+            for (int k = 0; k < grid.nbeats; k++) {
+                double tc = beatTime(k) + grid.beat / 2;
+                boolean in = false;
+                for (Section sc : sections) if (tc >= sc.t0 && tc < sc.t1) { in = true; break; }
+                sung[k] = !in;
+            }
+            int bw0 = Math.max(0, (int) Math.ceil((exStart - grid.t0) / grid.beat - 1e-6));
+            int bw1 = Math.min(grid.nbeats - 1, (int) Math.floor((exEnd - grid.t0) / grid.beat + 1e-6) - 1);
+            int o = -1;
+            for (int k = bw0; k <= bw1; k++) if (sung[k] && k % m == 0) { o = k; break; }
+
+            int[] eff = new int[grid.nbeats];
+            for (int k = 0; k < grid.nbeats; k++) eff[k] = grid.chord[k];
+            int[] cons = null;
+            List<int[]> segs = new ArrayList<>();
+            int runStart = -1, runBars = 0, cyc = 1, L = m;
+            if (o >= 0 && bw1 - o + 1 >= m) {
+                // taille du cycle : 1, 2, 4 ou 8 mesures, la plus courte qui se répète bien
+                int[] cand = {1, 2, 4, 8};
+                int chosen = -1, fallback = -1;
+                double fbR = -1;
+                for (int P : cand) {
+                    int LL = P * m;
+                    if (o + LL > bw1) break;
+                    int cnt = 0, eq = 0;
+                    for (int k = o; k + LL <= bw1; k++) {
+                        if (sung[k] && sung[k + LL]) { cnt++; if (grid.chord[k] == grid.chord[k + LL]) eq++; }
+                    }
+                    if (cnt < m) continue;
+                    double r = (double) eq / cnt;
+                    if (r > fbR) { fbR = r; fallback = P; }
+                    if (chosen < 0 && r >= 0.8) chosen = P;
+                }
+                if (chosen < 0) chosen = fallback;
+                if (chosen < 0) chosen = Math.max(1, Math.min(4, (bw1 - o + 1) / m));
+                cyc = chosen;
+                L = chosen * m;
+                cons = new int[L];
+                for (int pos = 0; pos < L; pos++) {
+                    int[] votes = new int[6];
+                    for (int k = o + pos; k <= bw1; k += L) if (sung[k]) votes[grid.chord[k]]++;
+                    int bi = 0;
+                    for (int c = 1; c < 6; c++) if (votes[c] > votes[bi]) bi = c;
+                    cons[pos] = bi;
+                }
+                for (int pos = 0; pos < L; pos++) {
+                    if (!segs.isEmpty() && segs.get(segs.size() - 1)[0] == cons[pos]) segs.get(segs.size() - 1)[1]++;
+                    else segs.add(new int[]{cons[pos], 1});
+                }
+                // durée pendant laquelle la grille fonctionne : la plus longue suite de mesures qui la suivent
+                int curStart = -1, curLen = 0;
+                for (int b = 0; o + (b + 1) * m - 1 <= bw1; b++) {
+                    int k0 = o + b * m, good = 0;
+                    boolean allSung = true;
+                    for (int i = 0; i < m; i++) {
+                        int k = k0 + i;
+                        if (!sung[k]) allSung = false;
+                        else if (grid.chord[k] == cons[(k - o) % L]) good++;
+                    }
+                    if (allSung && good >= Math.max(1, m - 1)) {
+                        if (curLen == 0) curStart = k0;
+                        curLen++;
+                        if (curLen > runBars) { runBars = curLen; runStart = curStart; }
+                    } else {
+                        curLen = 0;
+                    }
+                }
+                if (runStart >= 0) {
+                    for (int k = runStart; k < runStart + runBars * m && k < grid.nbeats; k++) eff[k] = cons[(k - o) % L];
+                }
+
+                demoSegs = segs;
+                say.append("Voici la grille d'accords. ");
+                card.append("\nGrille : ");
+                for (int i = 0; i < segs.size(); i++) {
+                    int c = segs.get(i)[0], n = segs.get(i)[1];
+                    if (i > 0) { say.append("Puis "); card.append(" │ "); }
+                    say.append(G_SPOKEN[c]).append(", ").append(valueWord(n)).append(", soit ").append(n).append(" temps. ");
+                    card.append(G_NAMES[c]).append(' ').append(valueShort(n));
+                }
+                if (runBars >= 2 * cyc) {
+                    say.append("Ensuite, on reprend la grille depuis le début. ");
+                    card.append("  ↻");
+                }
+                if (runBars > 0) {
+                    double ta = beatTime(runStart), tb = beatTime(runStart + runBars * m);
+                    say.append("Cette grille fonctionne pendant ").append(runBars).append(runBars > 1 ? " mesures" : " mesure")
+                            .append(", de ").append(spokenTime(ta)).append(" à ").append(spokenTime(tb));
+                    card.append("\nValable : ").append(runBars).append(runBars > 1 ? " mesures" : " mesure")
+                            .append(", de ").append(fmtTime((int) (ta * 1000))).append(" à ").append(fmtTime((int) (tb * 1000)));
+                    if (runBars >= 2 * cyc) {
+                        say.append(". Elle tourne ").append(runBars / cyc).append(" fois");
+                        card.append(" (").append(runBars / cyc).append(" fois)");
+                    }
+                    say.append(". ");
+                } else {
+                    say.append("Attention, dans cet extrait la grille change souvent : ne la prenez que comme un guide. ");
+                    card.append("\nValable : grille approximative");
+                }
+            }
+
+            // annonces d'accords pendant la lecture
+            for (int k = bw0; k <= bw1; k++) {
+                if (!sung[k]) continue;
+                int c = eff[k];
+                boolean restart = cons != null && runStart >= 0 && k > runStart && k < runStart + runBars * m && (k - o) % L == 0;
+                boolean segStart = k == bw0 || !sung[k - 1] || eff[k - 1] != c;
+                if (!(restart || segStart)) continue;
+                int bar = k / m + 1;
+                String txt = restart ? "On reprend. Mesure " + bar + ", " + G_SPOKEN[c]
+                        : (k % m == 0 ? "Mesure " + bar + ", " + G_SPOKEN[c] : "puis " + G_SPOKEN[c]);
+                chordEv.add(new VoiceEv(Math.max(0, beatTime(k)), txt, true));
+            }
+        }
+
+        // intro et pauses : uniquement les notes, jamais d'accord
+        boolean anySec = false;
+        for (Section sc : sections) {
+            if (sc.t1 <= exStart || sc.t0 >= exEnd) continue;
+            anySec = true;
+            String nm = sc.inst.name;
+            boolean piano = nm.toLowerCase(Locale.ROOT).contains("piano");
+            String what;
+            if ("Intro".equals(sc.label)) {
+                say.append("Au début, il y a l'intro : c'est la piste ").append(nm).append(" qui joue en premier. ");
+                what = "Intro, jouée par la piste " + nm + ". Voici ses notes.";
+            } else if ("Pause".equals(sc.label)) {
+                say.append("Quand le chant s'arrête, c'est la piste ").append(nm).append(" qui joue la pause. ");
+                what = "La pause, jouée par la piste " + nm + ". Voici ses notes.";
+            } else {
+                say.append("À la fin, après le chant, c'est la piste ").append(nm).append(" qui joue. ");
+                what = "La fin, jouée par la piste " + nm + ". Voici ses notes.";
+            }
+            otherEv.add(new VoiceEv(Math.max(0, sc.t0), what, true));
+            List<NoteGroup> gs = noteGroups(notesOf(sc.inst), sc.t0, sc.t1);
+            StringBuilder line = new StringBuilder(sc.label + " " + fmtTime((int) (sc.t0 * 1000)) + "-" + fmtTime((int) (sc.t1 * 1000)) + " · " + nm + " : ");
+            for (int i = 0; i < gs.size(); i++) {
+                NoteGroup g = gs.get(i);
+                otherEv.add(new VoiceEv(g.t, voiceText(g.pitches, piano), false));
+                if (i < 14) { if (i > 0) line.append(' '); line.append(groupCard(g)); }
+            }
+            if (gs.size() > 14) line.append(" …");
+            if (gs.isEmpty()) line.append("(pas de notes détectées)");
+            card.append("\n").append(line);
+            if ("Intro".equals(sc.label)) otherEv.add(new VoiceEv(sc.t1, "Et le chant arrive.", true));
+            else if ("Pause".equals(sc.label)) otherEv.add(new VoiceEv(sc.t1, "Et le chant reprend.", true));
+        }
+        if (anySec) say.append("Dans ces passages, je ne donne que les notes, sans accords. ");
+
+        // notes de la piste choisie dans les parties chantées (si demandé)
+        if (voiceNotes && voiceStem != null && !isDrums(voiceStem)) {
+            boolean piano = voiceStem.name.toLowerCase(Locale.ROOT).contains("piano");
+            for (NoteGroup g : noteGroups(notesOf(voiceStem), exStart, exEnd)) {
+                boolean skip = false;
+                for (Section sc : sections) if (g.t >= sc.t0 && g.t < sc.t1) { skip = true; break; }
+                if (!skip) for (VoiceEv c : chordEv) if (Math.abs(c.t - g.t) <= 0.15) { skip = true; break; }
+                if (!skip) otherEv.add(new VoiceEv(g.t, voiceText(g.pitches, piano), false));
+            }
+        }
+        say.append(demoSegs.isEmpty() ? "Écoutez bien." : "Pour finir, je vais vous montrer la grille en tapant les temps avec la main.");
+
+        List<VoiceEv> all = new ArrayList<>(chordEv);
+        all.addAll(otherEv);
+        Collections.sort(all, new java.util.Comparator<VoiceEv>() {
+            @Override public int compare(VoiceEv a, VoiceEv b) { return Double.compare(a.t, b.t); }
+        });
+        voiceEv = all;
+        explainText = card.toString();
+        return say.toString();
+    }
+
+    // ------------------------------------------------------------ analyse du morceau
+    /** Recalcule l'analyse si les pistes ou les notes ont changé. */
     private void ensureGrid() {
         double dur = durMs() / 1000.0;
         StringBuilder k = new StringBuilder();
@@ -984,9 +1412,22 @@ public class MainActivity extends Activity {
         grid = dur > 6 ? analyzeGrid(dur) : null;
     }
 
+    private static double corr(double[] x, double[] prof, int tonic) {
+        double mx = 0, my = 0;
+        for (int i = 0; i < 12; i++) { mx += x[i]; my += prof[i]; }
+        mx /= 12; my /= 12;
+        double sxy = 0, sxx = 0, syy = 0;
+        for (int pc = 0; pc < 12; pc++) {
+            double a = x[pc] - mx, b = prof[(pc - tonic + 12) % 12] - my;
+            sxy += a * b; sxx += a * a; syy += b * b;
+        }
+        return sxy / Math.sqrt(sxx * syy + 1e-9);
+    }
+
     /**
-     * Cherche le tempo, le nombre de temps par mesure (2, 3 ou 4), puis un accord par mesure
-     * choisi parmi six accords simples : Do, Ré m, Mi m, Fa, Sol, La m. Les mesures tombent à intervalles réguliers.
+     * Cherche le tempo, le nombre de temps par mesure (2, 3 ou 4), la tonalité, puis un accord par temps
+     * choisi parmi six accords simples (Do, Ré m, Mi m, Fa, Sol, La m) nommés par rapport au Do de la tonalité.
+     * Les changements d'accord tombent de préférence sur les temps forts.
      */
     private Grid analyzeGrid(double durSec) {
         int bins = (int) (durSec * 100) + 10;
@@ -1063,11 +1504,12 @@ public class MainActivity extends Activity {
         double barDur = bestM * beat;
         double t0 = (bestPh + bestJ * bestP) / 100.0;
         t0 -= Math.floor((t0 + 0.3 * barDur) / barDur) * barDur;
-        int nbars = (int) Math.ceil((durSec - t0) / barDur);
-        if (nbars < 1) return null;
+        int nbeats = (int) Math.ceil((durSec - t0) / beat);
+        if (nbeats < 8) return null;
 
-        // notes présentes dans chaque mesure
-        double[][] chroma = new double[nbars][12];
+        // notes présentes à chaque temps (et sur tout le morceau, pour la tonalité)
+        double[][] chroma = new double[nbeats][12];
+        double[] total = new double[12];
         for (Stem x : stems) {
             if (isDrums(x)) continue;
             List<PitchTranscriber.Note> ns = notesOf(x);
@@ -1075,73 +1517,84 @@ public class MainActivity extends Activity {
             String ln = x.name.toLowerCase(Locale.ROOT);
             double sw = isBass(x) ? 1.4 : ((ln.contains("chant") || ln.contains("voix") || ln.contains("vocal")) ? 0.5 : 1.0);
             for (PitchTranscriber.Note n : ns) {
-                int b0 = (int) Math.floor((n.start - t0) / barDur);
-                int b1 = (int) Math.floor((n.end - t0) / barDur);
-                for (int b = Math.max(0, b0); b <= Math.min(nbars - 1, b1); b++) {
-                    double ts = t0 + b * barDur, te = ts + barDur;
+                int b0 = (int) Math.floor((n.start - t0) / beat);
+                int b1 = (int) Math.floor((n.end - t0) / beat);
+                for (int b = Math.max(0, b0); b <= Math.min(nbeats - 1, b1); b++) {
+                    double ts = t0 + b * beat, te = ts + beat;
                     double ov = Math.min(n.end, te) - Math.max(n.start, ts);
                     if (ov <= 0) continue;
                     double w = ov * (0.4 + 0.6 * n.velocity / 127.0) * sw;
                     if (n.pitch < 55) w *= 1.6; // les graves donnent la fondamentale de l'accord
-                    chroma[b][((n.pitch % 12) + 12) % 12] += w;
+                    int pc = ((n.pitch % 12) + 12) % 12;
+                    chroma[b][pc] += w;
+                    total[pc] += w;
                 }
             }
         }
+        double sumT = 0;
+        for (double v : total) sumT += v;
+        if (sumT < 1e-6) return null;
 
-        // un accord par mesure, parmi les six accords simples ; on garde l'accord précédent si l'écart est faible
-        int[] chord = new int[nbars];
-        int prev = -1;
-        for (int b = 0; b < nbars; b++) {
+        // tonalité : la note qui joue le rôle du Do (un morceau mineur est lu via son relatif majeur)
+        double bestK = -2;
+        int kTonic = 0;
+        boolean kMinor = false;
+        for (int t = 0; t < 12; t++) {
+            double cM = corr(total, KS_MAJ, t), cm = corr(total, KS_MIN, t);
+            if (cM > bestK) { bestK = cM; kTonic = t; kMinor = false; }
+            if (cm > bestK) { bestK = cm; kTonic = t; kMinor = true; }
+        }
+        int tonic = kMinor ? (kTonic + 3) % 12 : kTonic;
+
+        // accord de chaque temps, par rapport au Do : Viterbi (peu de changements, de préférence sur les temps forts)
+        double[][] em = new double[nbeats][6];
+        for (int b = 0; b < nbeats; b++) {
+            double[] cv = new double[12];
             double tot = 0;
-            for (double v : chroma[b]) tot += v;
-            if (tot < 1e-6) { chord[b] = prev; continue; }
-            double best = -1e9;
-            int bi = 0;
-            double[] sc = new double[6];
+            for (int pc = 0; pc < 12; pc++) {
+                cv[pc] = chroma[b][pc] + 0.25 * ((b > 0 ? chroma[b - 1][pc] : 0) + (b + 1 < nbeats ? chroma[b + 1][pc] : 0));
+                tot += cv[pc];
+            }
+            if (tot < 1e-6) continue; // silence : aucun accord ne l'emporte
             for (int c = 0; c < 6; c++) {
                 double sSum = 0, inSum = 0;
                 for (int t = 0; t < 3; t++) {
-                    double v = chroma[b][G_TONES[c][t]];
+                    double v = cv[(tonic + G_TONES[c][t]) % 12];
                     sSum += (t == 0 ? 1.2 : 1.0) * v;
                     inSum += v;
                 }
-                sSum -= 0.35 * (tot - inSum);
-                sc[c] = sSum / tot;
-                if (sc[c] > best) { best = sc[c]; bi = c; }
+                em[b][c] = (sSum - 0.35 * (tot - inSum)) / tot;
             }
-            if (prev >= 0 && sc[prev] >= best - 0.08) bi = prev;
-            chord[b] = bi;
-            prev = bi;
         }
-        int first = -1;
-        for (int c : chord) if (c >= 0) { first = c; break; }
-        if (first < 0) return null;
-        for (int b = 0; b < nbars && chord[b] < 0; b++) chord[b] = first;
+        double[][] dp = new double[nbeats][6];
+        int[][] bp = new int[nbeats][6];
+        for (int c = 0; c < 6; c++) { dp[0][c] = em[0][c]; bp[0][c] = c; }
+        for (int b = 1; b < nbeats; b++) {
+            int pos = b % bestM;
+            boolean strong = pos == 0 || (bestM == 4 && pos == 2);
+            double pen = strong ? 0.25 : 0.7;
+            for (int c = 0; c < 6; c++) {
+                double best = dp[b - 1][c];
+                int arg = c;
+                for (int c2 = 0; c2 < 6; c2++) {
+                    if (c2 == c) continue;
+                    double v = dp[b - 1][c2] - pen;
+                    if (v > best) { best = v; arg = c2; }
+                }
+                dp[b][c] = best + em[b][c];
+                bp[b][c] = arg;
+            }
+        }
+        int[] chord = new int[nbeats];
+        int cur = 0;
+        double bb = -1e18;
+        for (int c = 0; c < 6; c++) if (dp[nbeats - 1][c] > bb) { bb = dp[nbeats - 1][c]; cur = c; }
+        for (int b = nbeats - 1; b >= 0; b--) { chord[b] = cur; cur = bp[b][cur]; }
 
         Grid g = new Grid();
-        g.t0 = t0; g.barDur = barDur; g.bpm = 60.0 / beat; g.meter = bestM; g.chord = chord;
+        g.t0 = t0; g.beat = beat; g.barDur = barDur; g.bpm = 60.0 / beat; g.meter = bestM; g.nbeats = nbeats;
+        g.tonic = tonic; g.minor = kMinor; g.minorTonic = kTonic; g.chord = chord;
         return g;
-    }
-
-    /** Affiche la grille (quatre mesures par ligne) et surligne la mesure en cours. */
-    private void updateGridLabel(double sec, boolean force) {
-        if (gridLabel == null || grid == null) return;
-        int cur = barAt(sec);
-        if (!force && cur == gridShownBar) return;
-        gridShownBar = cur;
-        int first = Math.max(0, (cur / 4) * 4 - 4);
-        int last = Math.min(grid.chord.length, first + 16);
-        SpannableStringBuilder sb = new SpannableStringBuilder(
-                "Mesure à " + grid.meter + " temps · " + Math.round(grid.bpm) + " bpm");
-        for (int i = first; i < last; i++) {
-            if ((i - first) % 4 == 0) sb.append("\n").append(String.format(Locale.US, "%3d ", i + 1));
-            String nm = String.format(Locale.US, "│%-5s", G_NAMES[Math.max(0, grid.chord[i])]);
-            int st = sb.length();
-            sb.append(nm);
-            if (i == cur) sb.setSpan(new BackgroundColorSpan(Ui.YELLOW_PILL), st, sb.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        sb.append("│");
-        gridLabel.setText(sb);
     }
 
     // ------------------------------------------------------------ puces de réglage du lecteur
@@ -1174,7 +1627,24 @@ public class MainActivity extends Activity {
                 @Override public void onClick(View v) { setSpeed(f); }
             }));
         }
-        addChipRow(card, "🐢 Vitesse de lecture", sp);
+        addChipRow(card, "🐢 Vitesse de lecture (de 10 % à 150 %)", sp);
+        final TextView speedLbl = Ui.text(this, "Réglage fin : " + Math.round(playSpeed * 100) + " %", 12, Ui.INK, true);
+        card.addView(speedLbl, Ui.lp(M, W, 0, 8, 0, 0));
+        SeekBar speedBar = new SeekBar(this);
+        speedBar.setMax(140); // 10 % .. 150 %
+        speedBar.setProgress(Math.max(0, Math.min(140, Math.round(playSpeed * 100) - 10)));
+        speedBar.setProgressTintList(ColorStateList.valueOf(Ui.ORANGE));
+        speedBar.setThumbTintList(ColorStateList.valueOf(Ui.ORANGE));
+        speedBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                if (!fromUser) return;
+                setSpeedLive((progress + 10) / 100f);
+                speedLbl.setText("Réglage fin : " + Math.round(playSpeed * 100) + " %");
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) { }
+            @Override public void onStopTrackingTouch(SeekBar sb) { render(false); }
+        });
+        card.addView(speedBar, new LinearLayout.LayoutParams(M, W));
 
         // 2. pistes jouées ensemble : on ajoute ou on retire à volonté
         List<TextView> mx = new ArrayList<>();
@@ -1211,13 +1681,22 @@ public class MainActivity extends Activity {
         addChipRow(card, "🔈 Moteur de la voix", en);
 
         List<TextView> ct = new ArrayList<>();
-        ct.add(optChip("Accords + notes", voiceNotes, new View.OnClickListener() {
+        ct.add(optChip("Accords + notes de la piste", voiceNotes, new View.OnClickListener() {
             @Override public void onClick(View v) { setVoiceNotes(true); }
         }));
         ct.add(optChip("Accords seulement", !voiceNotes, new View.OnClickListener() {
             @Override public void onClick(View v) { setVoiceNotes(false); }
         }));
-        addChipRow(card, "Ce que dit la voix", ct);
+        addChipRow(card, "Ce que dit la voix (hors intro et pauses)", ct);
+
+        List<TextView> nn = new ArrayList<>();
+        nn.add(optChip("Vrais noms (Fa dièse…)", !notesRelative, new View.OnClickListener() {
+            @Override public void onClick(View v) { notesRelative = false; render(false); }
+        }));
+        nn.add(optChip("Par rapport au Do de la tonalité", notesRelative, new View.OnClickListener() {
+            @Override public void onClick(View v) { notesRelative = true; render(false); }
+        }));
+        addChipRow(card, "Noms des notes (intro, pauses)", nn);
 
         // 4. intervalle à expliquer
         List<TextView> iv = new ArrayList<>();
@@ -1226,6 +1705,7 @@ public class MainActivity extends Activity {
                 exStart = posMs() / 1000.0;
                 if (exEnd <= exStart) exEnd = -1;
                 exActive = false;
+                explainText = "";
                 voiceLastSec = -10;
                 render(false);
             }
@@ -1235,6 +1715,7 @@ public class MainActivity extends Activity {
                 double t = posMs() / 1000.0;
                 if (exStart < 0 || t <= exStart + 1) { toast("Placez d'abord le début, puis avancez (20 s ou plus) avant de toucher Fin"); return; }
                 exEnd = t;
+                explainText = "";
                 voiceLastSec = -10;
                 render(false);
             }
@@ -1353,7 +1834,6 @@ public class MainActivity extends Activity {
                 if (x.playLabel != null) x.playLabel.setText(playText(x));
             }
         }
-        updateGridLabel(sec, force);
         updateLyrics(sec, force);
     }
 
@@ -1420,10 +1900,9 @@ public class MainActivity extends Activity {
         }
         card.addView(Ui.text(this, "En lecture : " + names, 12, Ui.MUTED, false), Ui.lp(M, W, 0, 3, 0, 4));
         buildPlayerOptions(card);
-        if (exStart >= 0 && exEnd > exStart) ensureGrid();
-        if (exStart >= 0 && exEnd > exStart && grid != null) {
-            gridLabel = Ui.text(this, "", 13, Ui.INK, true);
-            gridLabel.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        if (exStart >= 0 && exEnd > exStart && explainText.length() > 0) {
+            gridLabel = Ui.text(this, explainText, 12, Ui.INK, false);
+            gridLabel.setTypeface(Typeface.MONOSPACE);
             gridLabel.setBackground(Ui.box(Ui.CREAM, 12, 0, 0));
             gridLabel.setPadding(Ui.dp(10), Ui.dp(8), Ui.dp(10), Ui.dp(8));
             gridShownBar = -2;
@@ -2963,9 +3442,10 @@ public class MainActivity extends Activity {
     }
 
     /** Une séparation MVSEP complète avec un modèle donné : envoi, attente, téléchargement des pistes. */
-    private List<Stem> mvsepOnce(String token, File upload, String upName, String sepType, String opt1, String prefix)
+    private List<Stem> mvsepOnce(String token, File upload, String upName, String sepType, String opt1, String prefix, String title)
             throws Exception {
         String hash = null;
+        int netTries = 0;
         // MVSEP n'accepte qu'un seul fichier en attente par compte : si une tâche précédente n'est pas
         // terminée, on patiente et on réessaie (jusqu'à ~10 min) au lieu d'échouer.
         for (int attempt = 0; hash == null; attempt++) {
@@ -2976,11 +3456,22 @@ public class MainActivity extends Activity {
                 if (m.contains("unprocessed file in queue") && attempt < 40) {
                     sepStatus = stepTag + "Une tâche précédente est encore en cours chez MVSEP, attente…"; postLive();
                     Thread.sleep(15000);
+                } else if (MvsepClient.isNetworkError(e) && ++netTries < 4) {
+                    // réseau instable : on réessaie l'envoi au lieu d'abandonner
+                    sepStatus = stepTag + "Connexion instable, nouvel essai " + netTries + "/3"; postLive();
+                    Thread.sleep(8000);
                 } else {
                     throw e;
                 }
             }
         }
+        // on retient la tâche : si Android ferme l'application, la séparation reprend à la réouverture
+        prefs.edit().putString("pending_hash", hash).putString("pending_title", title == null ? "" : title).apply();
+        return mvsepFinish(hash, prefix);
+    }
+
+    /** Attente du résultat chez MVSEP puis téléchargement des pistes (aussi utilisé pour reprendre une tâche). */
+    private List<Stem> mvsepFinish(String hash, String prefix) throws Exception {
         setPct(20f); sepStatus = stepTag + "En file d'attente chez MVSEP"; postLive();
 
         final int[] polls = {0};
@@ -3001,14 +3492,47 @@ public class MainActivity extends Activity {
             sepStatus = stepTag + "Téléchargement : " + frName(r.name);
             postLive();
             File f = new File(getCacheDir(), prefix + i);
-            MvsepClient.download(r.url, f);
+            MvsepClient.downloadWithRetry(r.url, f);
             Stem s = new Stem(frName(r.name), f);
             s.poly = guessPoly(r.name);
             String low = r.name.toLowerCase(Locale.ROOT);
             s.selected = defaultSelected(low);
             out.add(s);
         }
+        prefs.edit().remove("pending_hash").remove("pending_title").apply();
         return out;
+    }
+
+    /** Reprend une séparation interrompue (application fermée par Android pendant l'attente). */
+    private void resumePending() {
+        final String hash = prefs.getString("pending_hash", "");
+        if (hash.isEmpty() || busy) return;
+        final String title = prefs.getString("pending_title", "");
+        busy = true;
+        sepRunning = true;
+        sepPct = 20f;
+        sepStatus = "Reprise de la séparation en cours chez MVSEP";
+        render(false);
+        keepAlive("Séparation en cours chez MVSEP");
+        exec.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    pctBase = 0f; pctSpan = 100f; stepTag = "";
+                    List<Stem> fresh = mvsepFinish(hash, "stem_");
+                    sepPct = 100f; sepStatus = "Terminé"; sepRunning = false;
+                    finishSeparation(fresh, title, "Séparation reprise et terminée", false);
+                } catch (Throwable e) {
+                    sepRunning = false;
+                    prefs.edit().remove("pending_hash").remove("pending_title").apply();
+                    toastLater("Reprise impossible : " + MvsepClient.explain(e));
+                    ui.post(new Runnable() { @Override public void run() { render(false); } });
+                } finally {
+                    sepRunning = false;
+                    busy = false;
+                    releaseKeepAlive();
+                }
+            }
+        });
     }
 
     /** Nom d'instrument en français à partir du nom renvoyé par MVSEP. */
@@ -3068,6 +3592,15 @@ public class MainActivity extends Activity {
                         return;
                     }
 
+                    long needBytes = 0;
+                    try {
+                        android.content.res.AssetFileDescriptor afd = getContentResolver().openAssetFileDescriptor(song, "r");
+                        if (afd != null) { needBytes = Math.max(0, afd.getLength()); afd.close(); }
+                    } catch (Exception ignored) { }
+                    long free = getCacheDir().getUsableSpace();
+                    if (needBytes > 0 && free < needBytes * 4 + 150L * 1024 * 1024) {
+                        throw new Exception("plus assez de place sur le téléphone (" + (free / (1024 * 1024)) + " Mo libres) : libérez de l'espace");
+                    }
                     File in = copyToCache(song, "input_song");
 
                     // MVSEP refuse tout ce qui n'est pas un vrai fichier audio : on vérifie le format réel
@@ -3096,11 +3629,15 @@ public class MainActivity extends Activity {
                     postLive();
                     List<Stem> fresh;
                     try {
-                        fresh = mvsepOnce(token, upload, upName, sepType, opt1, "stem_");
+                        fresh = mvsepOnce(token, upload, upName, sepType, opt1, "stem_", title);
                     } catch (Throwable mvsepFail) {
-                        String why = String.valueOf(mvsepFail.getMessage());
-                        if (why.length() > 160) why = why.substring(0, 160) + "…";
-                        throw new Exception("Séparation impossible (" + why + "). Vérifiez la clé API et la connexion, puis réessayez.");
+                        String raw = String.valueOf(mvsepFail.getMessage());
+                        boolean lost = raw.contains("a échoué") || raw.contains("not_found") || raw.contains("délai dépassé")
+                                || raw.contains("aucune piste");
+                        boolean kept = !lost && !prefs.getString("pending_hash", "").isEmpty();
+                        if (!kept) prefs.edit().remove("pending_hash").remove("pending_title").apply();
+                        throw new Exception("Séparation impossible : " + MvsepClient.explain(mvsepFail)
+                                + (kept ? ". La tâche continue chez MVSEP : rouvrez l'application pour la récupérer." : ""));
                     }
                     sepPct = 100f;
                     sepStatus = "Terminé";

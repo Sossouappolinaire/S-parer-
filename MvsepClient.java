@@ -22,6 +22,51 @@ final class MvsepClient {
 
     private static final String BASE = "https://mvsep.com/api/separation/";
     private static final Charset UTF8 = Charset.forName("UTF-8");
+    private static final String UA = "Mozilla/5.0 (Linux; Android) StemNotes/3.0";
+
+    /** Vrai pour une coupure réseau passagère (on peut réessayer), faux pour un refus du serveur. */
+    static boolean isNetworkError(Throwable e) {
+        if (e instanceof java.net.SocketException || e instanceof java.net.SocketTimeoutException
+                || e instanceof java.net.UnknownHostException || e instanceof java.io.EOFException
+                || e instanceof javax.net.ssl.SSLException) return true;
+        String m = String.valueOf(e.getMessage()).toLowerCase(java.util.Locale.ROOT);
+        return m.contains("timeout") || m.contains("timed out") || m.contains("connection reset")
+                || m.contains("unexpected end of stream") || m.contains("software caused connection abort");
+    }
+
+    /** Message clair pour l'utilisateur, selon la vraie cause. */
+    static String explain(Throwable e) {
+        String m = String.valueOf(e.getMessage());
+        if (e instanceof OutOfMemoryError) return "mémoire du téléphone insuffisante : fermez les autres applications puis réessayez";
+        if (e instanceof java.net.UnknownHostException) return "pas de connexion Internet (ou le réseau bloque mvsep.com)";
+        if (e instanceof javax.net.ssl.SSLException)
+            return "connexion sécurisée refusée : vérifiez la date et l'heure du téléphone (réglage automatique), puis réessayez";
+        if (e instanceof java.net.SocketTimeoutException) return "réseau trop lent ou coupé : essayez en Wi-Fi";
+        if (e instanceof java.net.SocketException || e instanceof java.io.EOFException)
+            return "connexion coupée pendant l'envoi : essayez en Wi-Fi";
+        if (m.contains("ENOSPC") || m.toLowerCase(java.util.Locale.ROOT).contains("no space"))
+            return "plus de place sur le téléphone : libérez de l'espace";
+        if (m.contains("HTTP 401") || m.contains("HTTP 403") || m.toLowerCase(java.util.Locale.ROOT).contains("token"))
+            return "clé API refusée : vérifiez-la dans Profil";
+        if (m.length() > 160) m = m.substring(0, 160) + "…";
+        return m;
+    }
+
+    /** Téléchargement avec 3 essais : un réseau mobile instable ne fait plus échouer toute la séparation. */
+    static void downloadWithRetry(String url, File dest) throws IOException {
+        IOException last = null;
+        for (int i = 0; i < 3; i++) {
+            try {
+                download(url, dest);
+                return;
+            } catch (IOException e) {
+                last = e;
+                if (!isNetworkError(e) && !String.valueOf(e.getMessage()).contains("HTTP 5")) throw e;
+                try { Thread.sleep(4000L * (i + 1)); } catch (InterruptedException ie) { throw new IOException("interrompu"); }
+            }
+        }
+        throw last;
+    }
 
     interface Status {
         void onStatus(String status);
@@ -59,6 +104,7 @@ final class MvsepClient {
         c.setRequestMethod("POST");
         c.setConnectTimeout(30000);
         c.setReadTimeout(180000);
+        c.setRequestProperty("User-Agent", UA);
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + boundary);
         c.setFixedLengthStreamingMode(pre.size() + audio.length() + post.length);
         OutputStream os = c.getOutputStream();
@@ -100,6 +146,7 @@ final class MvsepClient {
                 HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                 c.setConnectTimeout(30000);
                 c.setReadTimeout(60000);
+                c.setRequestProperty("User-Agent", UA);
                 body = readBody(c);
                 j = new JSONObject(body);
                 netFails = 0;
@@ -160,6 +207,7 @@ final class MvsepClient {
         HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
         c.setConnectTimeout(30000);
         c.setReadTimeout(120000);
+        c.setRequestProperty("User-Agent", UA);
         int code = c.getResponseCode();
         if (code >= 400) throw new IOException("Téléchargement : HTTP " + code);
         InputStream in = c.getInputStream();

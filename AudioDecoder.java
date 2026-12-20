@@ -44,8 +44,11 @@ final class AudioDecoder {
             codec.configure(format, null, null, 0);
             codec.start();
 
-            float[] buf = new float[1 << 20];
+            long durUs0 = format.containsKey(MediaFormat.KEY_DURATION) ? format.getLong(MediaFormat.KEY_DURATION) : 0;
+            long expected = durUs0 > 0 ? (long) (durUs0 / 1e6 * rate) + rate : (1 << 20);
+            float[] buf = new float[(int) Math.max(1 << 16, Math.min(expected, 200_000_000L))];
             int n = 0;
+            boolean pcmFloat = false;
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             boolean inputDone = false;
             boolean outputDone = false;
@@ -71,12 +74,22 @@ final class AudioDecoder {
                     if (ob != null && info.size > 0) {
                         ob.position(info.offset);
                         ob.limit(info.offset + info.size);
-                        ShortBuffer sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
-                        while (sb.remaining() >= channels) {
-                            float sum = 0;
-                            for (int c = 0; c < channels; c++) sum += sb.get();
-                            if (n == buf.length) buf = Arrays.copyOf(buf, buf.length * 2);
-                            buf[n++] = sum / channels / 32768f;
+                        if (pcmFloat) {
+                            java.nio.FloatBuffer fb = ob.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                            while (fb.remaining() >= channels) {
+                                float sum = 0;
+                                for (int c = 0; c < channels; c++) sum += fb.get();
+                                if (n == buf.length) buf = Arrays.copyOf(buf, buf.length + (buf.length >> 1));
+                                buf[n++] = sum / channels;
+                            }
+                        } else {
+                            ShortBuffer sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                            while (sb.remaining() >= channels) {
+                                float sum = 0;
+                                for (int c = 0; c < channels; c++) sum += sb.get();
+                                if (n == buf.length) buf = Arrays.copyOf(buf, buf.length + (buf.length >> 1));
+                                buf[n++] = sum / channels / 32768f;
+                            }
                         }
                     }
                     codec.releaseOutputBuffer(oi, false);
@@ -87,6 +100,8 @@ final class AudioDecoder {
                         channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT);
                     if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
                         rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
+                    if (of.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                        pcmFloat = of.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT;
                 }
             }
             return resample(buf, n, rate, targetRate);
@@ -161,6 +176,7 @@ final class AudioDecoder {
             raf.setLength(0);
             raf.write(new byte[44]);
 
+            boolean pcmFloat = false;
             byte[] chunk = new byte[1 << 16];
             int cp = 0;
             long dataBytes = 0;
@@ -190,7 +206,18 @@ final class AudioDecoder {
                     if (ob != null && info.size > 0) {
                         ob.position(info.offset);
                         ob.limit(info.offset + info.size);
-                        ShortBuffer sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                        ShortBuffer sb;
+                        if (pcmFloat) { // certains téléphones décodent en flottant : on convertit en 16 bits
+                            java.nio.FloatBuffer fb = ob.order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer();
+                            short[] conv = new short[fb.remaining()];
+                            for (int q = 0; q < conv.length; q++) {
+                                float v = Math.max(-1f, Math.min(1f, fb.get()));
+                                conv[q] = (short) (v * 32767f);
+                            }
+                            sb = ShortBuffer.wrap(conv);
+                        } else {
+                            sb = ob.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
+                        }
                         while (sb.remaining() >= channels) {
                             short s0 = sb.get();
                             short s1 = s0;
@@ -224,6 +251,8 @@ final class AudioDecoder {
                     if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE))
                         rate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE);
                     outCh = (channels == 1 || forceMono) ? 1 : 2;
+                    if (of.containsKey(MediaFormat.KEY_PCM_ENCODING))
+                        pcmFloat = of.getInteger(MediaFormat.KEY_PCM_ENCODING) == android.media.AudioFormat.ENCODING_PCM_FLOAT;
                 }
             }
             if (cp > 0) {

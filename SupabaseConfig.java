@@ -14,6 +14,9 @@ final class SupabaseConfig {
     private static final String URL_BASE = "https://hvjgqaxejqnvgvefjhnj.supabase.co";
     private static final String ANON_KEY = "sb_publishable_65fqWs6C2pi_ToCuTxnqZg_V9OyUA3v";
 
+    /** Clé MVSEP intégrée : enregistrée automatiquement au premier lancement après l'installation. */
+    static final String DEFAULT_MVSEP_TOKEN = "v7zl3GG9jrnYNAyDIW7WVyl1ZoT62u";
+
     private SupabaseConfig() {}
 
     /** Renvoie la clé MVSEP, ou une chaîne vide si elle est introuvable. */
@@ -31,6 +34,7 @@ final class SupabaseConfig {
         HttpURLConnection c = (HttpURLConnection) new URL(u).openConnection();
         c.setConnectTimeout(15000);
         c.setReadTimeout(15000);
+        c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android) StemNotes/3.0");
         c.setRequestProperty("apikey", ANON_KEY);
         c.setRequestProperty("Authorization", "Bearer " + ANON_KEY);
         int code = c.getResponseCode();

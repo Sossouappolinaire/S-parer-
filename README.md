@@ -84,3 +84,32 @@ Dans la carte **Lecteur** :
 
 ## La voix ne parle que sur demande (v2.1)
 Sans demande, la lecture est exactement comme avant : la voix ne dit rien et la grille d'accords n'est pas affichée. La voix et la grille n'apparaissent que lorsque vous définissez un intervalle (📍 Début, 🏁 Fin) et touchez **▶ Expliquer l'intervalle**. Les puces de piste dans « Piste à expliquer » servent seulement à choisir la piste commentée (par défaut : le piano, sinon la première piste avec notes).
+
+## Ralenti jusqu'à 10 % (v2.2)
+La vitesse va maintenant de **10 % à 150 %** : un curseur « Réglage fin » en plus des puces 0,25× · 0,5× · 0,75× · 1× · 1,25×. Si l'appareil refuse une vitesse très basse, l'app revient à la dernière vitesse acceptée et le dit.
+
+## L'explication comme un cours (v2.3)
+Quand vous touchez **▶ Expliquer l'intervalle**, la voix fait un petit cours :
+- **Tonalité** : elle la dit (ex. « Fa dièse majeur ») et précise que cette note est notre Do. Tous les accords sont nommés par rapport au Do de la tonalité, avec seulement Do, Ré m, Mi m, Fa, Sol, La m. Un morceau mineur est lu via son relatif majeur.
+- **Mesure et tempo** : nombre de temps, battements par minute, un temps = une noire.
+- **Grille d'accords avec les durées en valeurs de notes** : « Fa, une ronde, soit 4 temps. Puis Sol, une noire… Ensuite on reprend la grille depuis le début. » Les changements d'accord tombent de préférence sur les temps forts.
+- **Durée de validité** : « Cette grille fonctionne pendant 8 mesures, de … à …, elle tourne 2 fois ».
+- **Intro et pauses** : l'instrument qui joue en premier fait l'intro ; quand le chant s'arrête, l'instrument qui joue fait la pause (ou la fin). Pour ces passages la voix donne **uniquement les notes**, jamais d'accord. Les notes sont aussi écrites sur la fiche du Lecteur. Réglage « Noms des notes » : vrais noms ou par rapport au Do de la tonalité.
+- Pendant la lecture : « Mesure 5, Fa », « puis Sol », « On reprend… ». Le réglage « Accords + notes de la piste » ajoute aussi les notes de la piste choisie dans les parties chantées.
+Il faut une piste de chant (nom contenant chant, voix ou vocal) avec ses notes analysées pour détecter l'intro et les pauses.
+
+## Démonstration en tapant les temps (v2.4)
+Après l'introduction parlée, la voix montre la grille : un **coup de main par temps**, et l'accord est dit au moment où il change (ex. « Do » puis quatre coups, « Sol » puis quatre coups…). Tour 1 : les accords. Tour 2, « on recommence » : elle relit la grille avec la durée de chaque accord (« Do, une ronde »). Puis la musique démarre. Le rythme de la démonstration suit le tempo du morceau (jamais plus rapide que 110 battements par minute) et le réglage de vitesse.
+
+## Version 3.0 : séparation plus fiable sur tous les téléphones
+- **Réseau instable** : l'envoi est réessayé 3 fois et chaque téléchargement de piste 3 fois, au lieu d'échouer au premier incident.
+- **Application fermée par Android** (téléphones à batterie agressive) : la tâche MVSEP est mémorisée et la séparation **reprend toute seule** à la réouverture, sans renvoyer le fichier.
+- **Écran éteint** : le téléphone reste éveillé pendant la séparation (verrou de veille partiel).
+- **Mémoire** : application autorisée à utiliser plus de mémoire, et le décodage audio n'en gaspille plus (moins de plantages sur les téléphones de 2 à 3 Go).
+- **Décodage audio** : prise en charge des téléphones qui décodent en flottant, en plus du 16 bits.
+- **Place disponible** vérifiée avant de commencer, avec un message clair.
+- **Messages d'erreur précis** : pas d'Internet, réseau trop lent, date/heure du téléphone fausse (connexion sécurisée refusée), clé API refusée, mémoire insuffisante, plus de place.
+- Les requêtes s'identifient avec un User-Agent standard (certains réseaux bloquent celui par défaut d'Android).
+
+## Clé enregistrée automatiquement (v3.1)
+Au premier lancement après l'installation, la clé MVSEP intégrée est enregistrée toute seule (plus besoin de la saisir dans Profil). Elle n'est plus remplacée par la clé en ligne ; si vous en saisissez une autre dans Profil, elle est conservée.
